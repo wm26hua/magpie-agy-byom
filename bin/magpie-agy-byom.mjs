@@ -4,33 +4,31 @@ import { loadConfig, DEFAULT_CONFIG, loadMagpiePluginOptions } from '../src/conf
 import { applyBridge, bridgeOrigin, rollbackBridge, runDoctor } from '../src/ops.mjs'
 import { createBridgeServer } from '../src/server.mjs'
 
-const help = `Usage: magpie-agy-byom <command> [options]
-Alias: magpie-agy-bridge
+const help = `用法：magpie-agy-byom <命令> [选项]
 
-  start       Run the loopback bridge until SIGINT or SIGTERM
-  status      Read the running bridge's public counters
-  doctor      Check Node, Magpie, the bridge and local setup
-  apply       Configure the login hook or Windows user environment
-  rollback    Restore the environment and remove managed changes
-  help        Show these commands
+  start       启动本机桥接服务，收到 SIGINT 或 SIGTERM 时退出
+  status      查看桥接服务的公开统计信息
+  doctor      只读检查 Node.js、Magpie、桥接服务和本机配置
+  apply       配置登录脚本或 Windows 用户环境变量
+  rollback    撤销本工具管理的环境配置
+  help        显示帮助
 
-  --host <host>         Loopback host (default ${DEFAULT_CONFIG.host})
-  --port <port>         Bridge port (default ${DEFAULT_CONFIG.port}, 0 for start only)
-  --magpie-url <url>    Magpie base (default ${DEFAULT_CONFIG.magpieUrl})
-  --official-url <url>  Trusted Cloud Code base for start (default ${DEFAULT_CONFIG.officialUrl})
-  --home <dir>          Target home (Windows registry uses the current profile only)
-  --sync-settings       Also merge local custom model rows during apply
-  --skip-health-check   Skip apply's preflight (Windows user variables are persistent)
-  --restore-backup      Roll back from verified snapshots when unchanged
-  --dry-run             Preview apply or rollback without writing
-  --json                Print machine-readable output`
+  --host <host>         回环地址（默认 ${DEFAULT_CONFIG.host}）
+  --port <port>         桥接端口（默认 ${DEFAULT_CONFIG.port}，仅 start 可用 0）
+  --magpie-url <url>    start 和 doctor 使用的 Magpie 地址（默认 ${DEFAULT_CONFIG.magpieUrl}）
+  --official-url <url>  start 使用的可信 Cloud Code 地址（默认 ${DEFAULT_CONFIG.officialUrl}）
+  --home <dir>          目标主目录（Windows 注册表仅限当前用户）
+  --skip-health-check   跳过 apply 前的健康检查（Windows 用户变量会持久保存）
+  --restore-backup      登录脚本未被改动时，从校验通过的备份恢复
+  --dry-run             预览 apply 或 rollback 的操作，不写入更改
+  --json                输出 JSON`
 
 const endpoint = ['host', 'port']
 const allowed = {
   start: [...endpoint, 'magpie-url', 'official-url'],
   status: endpoint,
   doctor: [...endpoint, 'magpie-url', 'home'],
-  apply: [...endpoint, 'magpie-url', 'home', 'dry-run', 'sync-settings', 'skip-health-check'],
+  apply: [...endpoint, 'home', 'dry-run', 'skip-health-check'],
   rollback: ['home', 'dry-run', 'restore-backup'],
   help: [],
 }
@@ -40,7 +38,7 @@ const asJson = argv.includes('--json')
 
 function argumentsForCommand() {
   const command = argv.find(value => !value.startsWith('-')) ?? 'help'
-  if (!Object.hasOwn(allowed, command)) throw new Error('Unknown command. Run magpie-agy-byom help.')
+  if (!Object.hasOwn(allowed, command)) throw new Error('未知命令。请运行 magpie-agy-byom help 查看帮助。')
   const options = Object.fromEntries(allowed[command].map(key => [key, { type: strings.has(key) ? 'string' : 'boolean' }]))
   options.json = { type: 'boolean' }
   options.help = { type: 'boolean', short: 'h' }
@@ -49,7 +47,7 @@ function argumentsForCommand() {
     if (positionals.length > 1 || command !== (positionals[0] ?? 'help') ||
         (values.home !== undefined && !values.home.trim())) throw new Error()
     return { command: values.help ? 'help' : command, flags: values }
-  } catch { throw new Error(`Invalid arguments for ${command}. Run magpie-agy-byom help.`) }
+  } catch { throw new Error(`${command} 的参数无效。请运行 magpie-agy-byom help 查看帮助。`) }
 }
 
 function print(result) {
@@ -68,7 +66,7 @@ async function status(config) {
     if (ok !== true || !Number.isSafeInteger(catalog?.cachedModelCount) || !Number.isSafeInteger(catalog?.routeCount)) throw new Error()
     // Only expose known counters, even if another application owns the port.
     return { ok, origin, catalog: { cachedModelCount: catalog.cachedModelCount, routeCount: catalog.routeCount } }
-  } catch { throw new Error(`Bridge status unavailable at ${origin}. Check the port and run doctor.`) }
+  } catch { throw new Error(`无法获取 ${origin} 的桥接状态，请检查端口并运行 doctor。`) }
 }
 
 async function start(config) {
@@ -78,7 +76,7 @@ async function start(config) {
   const shutdown = async () => {
     if (stopping) return
     stopping = true
-    try { await bridge.stop() } catch { reportError(new Error('Bridge shutdown failed.')) }
+    try { await bridge.stop() } catch { reportError(new Error('桥接服务关闭失败。')) }
   }
   process.once('SIGINT', shutdown)
   process.once('SIGTERM', shutdown)
@@ -98,14 +96,12 @@ async function main() {
   if (command === 'start') return start(config)
   if (command === 'status') return print(await status(config))
   if (command === 'doctor') return print(await runDoctor({ ...config, ...local }))
-  return print(await applyBridge({
-    ...config, ...local, syncSettings: flags['sync-settings'], skipHealthCheck: flags['skip-health-check'],
-  }))
+  return print(await applyBridge({ ...local, host: config.host, port: config.port, skipHealthCheck: flags['skip-health-check'] }))
 }
 
 function reportError(error) {
-  const message = error.code === 'EADDRINUSE' ? 'Bridge port in use. Choose another --port.'
-    : error.code ? `Operation failed (${error.code}). Check file permissions and network settings.` : error.message
+  const message = error.code === 'EADDRINUSE' ? '桥接端口已被占用，请用 --port 指定其他端口。'
+    : error.code ? `操作失败（${error.code}），请检查文件权限和网络设置。` : error.message
   console.error(asJson ? JSON.stringify({ error: message }) : message)
   process.exitCode = 1
 }

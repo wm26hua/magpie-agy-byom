@@ -22,8 +22,11 @@ function catalogWith(fetchImpl) {
 }
 
 test('config permits ephemeral loopback ports and limits credential-bearing official destinations', () => {
-  const config = loadConfig({ port: 0 }, { MAGPIE_BRIDGE_PORT: '9999', MAGPIE_URL: 'http://127.0.0.1:3425/' });
-  assert.equal(config.port, 0);
+  const env = { MAGPIE_AGY_BYOM_HOST: 'localhost', MAGPIE_AGY_BYOM_PORT: '9999', MAGPIE_URL: `${magpieUrl}/` };
+  const config = loadConfig({}, env);
+  assert.equal(config.host, 'localhost');
+  assert.equal(config.port, 9999);
+  assert.equal(loadConfig({ port: 0 }, env).port, 0);
   assert.equal(config.magpieUrl, magpieUrl);
   for (const invalid of [
     { host: '0.0.0.0' }, { port: 65536 }, { magpieUrl: 'https://example.test' },
@@ -46,7 +49,6 @@ test('plugin options are allowlisted and explicit configuration takes precedence
   });
   assert.equal(calls[0].file, 'magpie');
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.name, 'magpie-agy-byom');
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].args, ['plugin', 'options', manifest.name]);
   assert.ok(!calls[0].shell);
@@ -65,23 +67,17 @@ test('plugin options are allowlisted and explicit configuration takes precedence
   assert.equal(explicit.magpieUrl, magpieUrl);
   assert.equal(explicit.requestTimeoutMs, 8500);
   assert.equal(explicit.catalogCacheTtlMs, 1234);
-});
 
-test('option lookup falls back to the original package name and then the local package root', async () => {
   const root = fileURLToPath(new URL('..', import.meta.url)).slice(0, -1);
-  const lookup = ['magpie-agy-byom', 'magpie-agy-bridge', root];
-  for (const installedAs of ['magpie-agy-bridge', root]) {
-    const names = [];
-    const options = await loadMagpiePluginOptions({
-      execFileImpl(_file, args, _options, callback) {
-        const name = args.at(-1);
-        names.push(name);
-        callback(null, name === installedAs ? '{"autoConfigureShellHook":false}' : '{}');
-      },
-    });
-    assert.deepEqual(names, lookup.slice(0, lookup.indexOf(installedAs) + 1));
-    assert.deepEqual(options, { autoConfigureShellHook: false });
-  }
+  const names = [];
+  const local = await loadMagpiePluginOptions({
+    execFileImpl(_file, args, _options, callback) {
+      names.push(args.at(-1));
+      callback(null, args.at(-1) === root ? '{"autoConfigureShellHook":false}' : '{}');
+    },
+  });
+  assert.deepEqual(names, [manifest.name, root]);
+  assert.deepEqual(local, { autoConfigureShellHook: false });
 });
 
 test('plugin option bounds are inclusive and invalid fields are ignored independently', async () => {

@@ -4,6 +4,8 @@
 
 ## 一键安装
 
+如果你用过改名前的版本，请先[用旧版撤销配置](#从旧版升级)，再安装新版。
+
 **Magpie 图形界面**　Plugins → Discover → Have one in mind? → Install → `wm26hua/magpie-agy-byom`
 
 在 **Discover** 页留空搜索框，点击 **Have one in mind?** 下的 **Install**，粘贴 `wm26hua/magpie-agy-byom` 并确认。全程无需打开终端。
@@ -18,7 +20,7 @@ magpie plugin add wm26hua/magpie-agy-byom
 
 请先完全退出 Antigravity，启动本机 Magpie 网关，并确认至少有一个聊天模型可供智能体使用。本插件按 Magpie v0.1.6571 的插件接口开发，使用 Magpie 的 Bun 宿主运行，无第三方 npm 依赖，无需单独安装 Node.js 或启动后台服务。
 
-1. **打开插件开关。** 在 Magpie 的 **设置 → 插件（Settings → Plugins）** 中启用 **Antigravity Bridge**。插件会启动桥接服务并自动配置环境。打开本机的[只读状态页](http://127.0.0.1:3426/)即可确认服务是否已启动。
+1. **打开插件开关。** 在 Magpie 的 **设置 → 插件（Settings → Plugins）** 中启用 **Antigravity Bridge**。如果 **自动配置 Antigravity 环境** 未勾选，请勾选并保存。打开本机的[只读状态页](http://127.0.0.1:3426/)即可确认桥接服务是否已启动。
 2. **连接智能体。** 在 **智能体（Agents）→ Antigravity Bridge** 中选择 **Magpie**，点击 **连接（Connect）**。注意区分名称相近的内置智能体 **Antigravity**。
 3. **重新启动 Antigravity。** 新建对话，打开模型选择器，选择 Magpie 模型或原生 Gemini 模型。
 
@@ -43,7 +45,9 @@ magpie plugin add wm26hua/magpie-agy-byom
 
 ### 各系统会改动什么
 
-插件通过 `CLOUD_CODE_URL` 和 `GOOGLE_GEMINI_BASE_URL` 将 Antigravity 的请求指向本机桥接服务。
+连接智能体后，Magpie 在 Antigravity 设置中管理 `magpie-agy-byom/` 开头的模型条目和连接标记 `magpieAgyByomConnected`。即使共享列表暂时为空，标记也会保留，便于继续同步。断开连接时，Magpie 会恢复原有设置。
+
+自动配置开关单独控制启动环境。插件通过 `CLOUD_CODE_URL` 和 `GOOGLE_GEMINI_BASE_URL` 将 Antigravity 的请求指向本机桥接服务。
 
 | 系统 | 自动配置方式 | 撤销方式 |
 | --- | --- | --- |
@@ -52,11 +56,21 @@ magpie plugin add wm26hua/magpie-agy-byom
 
 详见[环境配置与恢复](./DESIGN.md#环境配置与恢复)，其中也说明了如何处理旧版 `AICODE_ENDPOINT_URL` 设置。
 
+### 从旧版升级
+
+新版使用独立的状态目录，无法读取旧版的恢复记录。请先完全退出 Antigravity，保留旧版和备份，按以下顺序操作。
+
+1. 保持旧版插件启用，取消勾选 **自动配置 Antigravity 环境**，点击 **保存设置**，等待插件重新加载。
+2. 在 **智能体（Agents）** 中断开 **Antigravity Bridge**。
+3. 如果曾用旧版命令行手动写入环境或模型设置，请退出 Magpie，再用**旧版命令行**执行 `rollback`。智能体仍连接时，旧版命令行会跳过模型回滚。
+
+确认旧版已撤销配置后再升级，按[启用步骤](#安装后三步启用)重新配置环境并连接智能体。
+
 ### 暂停使用或卸载
 
 - **临时停用**　关闭插件开关。Magpie 会断开智能体连接、还原其管理的设置并停止桥接服务。Linux 和 macOS 会保留登录代码块，服务离线时它不会改写环境。重启 Antigravity 后即可继续使用原生模型。再次启用时，请重新连接智能体。
-- **卸载插件**　先保持插件开启，取消勾选 **自动配置 Antigravity 环境** 并保存。等插件重新加载后，在 **Agents** 中断开 **Antigravity Bridge**，再到插件设置中卸载并重启 Antigravity。请妥善保管 `~/.config/magpie-agy-bridge/backups/` 中可能含有私人配置的备份。
-- **Windows 异常退出后恢复**　断电或强制结束进程可能使变量仍指向离线的桥接服务。重新启动 Magpie 并启用插件，取消勾选自动配置选项后保存。开发者也可关闭 Magpie，在源码目录用 Node.js 22 或更高版本运行 `node ./bin/magpie-agy-bridge.mjs rollback`。恢复后请重新启动 Antigravity。
+- **卸载插件**　先保持插件开启，取消勾选 **自动配置 Antigravity 环境** 并保存。等插件重新加载后，在 **Agents** 中断开 **Antigravity Bridge**，再到插件设置中卸载并重启 Antigravity。请妥善保管 `~/.config/magpie-agy-byom/backups/` 中的登录配置备份，其中可能含有私人信息。
+- **Windows 异常退出后恢复**　断电或强制结束进程可能使变量仍指向离线的桥接服务。重新启动 Magpie 并启用插件，取消勾选自动配置选项后保存。开发者也可关闭 Magpie，在源码目录用 Node.js 22 或更高版本运行 `node ./bin/magpie-agy-byom.mjs rollback`。恢复后请重新启动 Antigravity。
 
 ## 数据与安全
 
@@ -75,7 +89,11 @@ npm run smoke -- --skip-live-gen
 
 `npm test` 使用临时用户目录和本机模拟服务。第二条命令使用模拟的 Google 服务，读取真实的 Magpie 模型列表，跳过实际生成。**直接运行 `npm run smoke` 会向模型服务商发送三次真实生成请求，可能消耗配额。**
 
-若要单独调试桥接服务，请先停用插件，再运行 `npm start`。运行 `node ./bin/magpie-agy-bridge.mjs help` 可查看诊断、手动配置和回滚命令。协议、兼容范围和测试限制见[设计说明](./DESIGN.md)。
+运行 `node ./bin/magpie-agy-byom.mjs doctor --json` 可检查网关、桥接服务、环境配置和智能体连接标记。该命令只读，不会修改配置。若要单独调试桥接服务，请先停用插件，再运行 `npm start`。`start` 和 `doctor` 均可用 `--magpie-url` 指定本机网关地址。
+
+命令行可通过 `MAGPIE_AGY_BYOM_HOST` 和 `MAGPIE_AGY_BYOM_PORT` 指定桥接服务的回环地址和端口。插件智能体写入的模型地址始终使用 `127.0.0.1:3426`。
+
+`apply` 和 `rollback` 只配置或恢复启动环境，均支持用 `--dry-run` 预览。模型设置由 Magpie 在智能体连接期间管理。运行 `node ./bin/magpie-agy-byom.mjs help` 查看全部命令，输出字段见[开发者命令行](./DESIGN.md#开发者命令行)。
 
 ## 致谢与参考项目
 

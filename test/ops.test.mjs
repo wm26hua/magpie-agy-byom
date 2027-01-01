@@ -32,10 +32,11 @@ const oldEndpoint = 'http://127.0.0.1:24180'; // A literal for comparisons only.
 
 test('the root package registers one host, an agent and a sandboxed settings panel', () => {
   const dir = new URL('../', import.meta.url);
-  const { name, main, bin, magpie } = JSON.parse(read(new URL('package.json', dir)));
+  const { name, main, bin, scripts: commands, magpie } = JSON.parse(read(new URL('package.json', dir)));
   assert.equal(name, 'magpie-agy-byom');
-  assert.equal(bin[name], './bin/magpie-agy-bridge.mjs');
-  assert.equal(bin['magpie-agy-bridge'], bin[name]);
+  assert.deepEqual(bin, { [name]: `./bin/${name}.mjs` });
+  assert.equal(commands.start, `node ${bin[name]} start`);
+  assert.ok(existsSync(new URL(bin[name], dir)));
   assert.equal(main, './plugin/host.js');
   assert.equal(magpie.agent, './plugin/agent.js');
   assert.equal(magpie.name, 'Antigravity Bridge');
@@ -107,14 +108,14 @@ test('agent keeps its ownership marker through empty catalogs and refills', () =
   assert.equal(agent.name, 'Antigravity Bridge');
   assert.equal(agent.config, '~/.gemini/antigravity/settings.json');
   assert.deepEqual(agent.merge, [modelPath]);
-  const expected = { magpieAgyBridgeConnected: true, [modelPath]: {} };
+  const expected = { magpieAgyByomConnected: true, [modelPath]: {} };
   assert.deepEqual(connect(), expected);
   for (const models of [undefined, null, [], [{ id: '../bad' }]]) assert.deepEqual(connect({ models }), expected);
   const id = 'provider-1/auto/demo-2.0-chat';
   const populated = connect({ models: [{ id, name: 'Demo' }] });
   assert.deepEqual(populated, {
-    magpieAgyBridgeConnected: true,
-    [modelPath]: { [`magpie-plugin/${id}`]: { label: 'Demo (Magpie)', modelName: `gemini-api://http://127.0.0.1:3426/models/${id}` } },
+    magpieAgyByomConnected: true,
+    [modelPath]: { [`magpie-agy-byom/${id}`]: { label: 'Demo (Magpie)', modelName: `gemini-api://http://127.0.0.1:3426/models/${id}` } },
   });
   assert.deepEqual(connect({ models: [] }), expected);
   assert.deepEqual(connect({ models: [{ id, name: 'Demo' }] }), populated);
@@ -130,10 +131,10 @@ test('agent prefers renamed labels and encodes only URL segments of literal rout
   const rows = connect({ models })['customModelsConfig.customModels'];
   const base = 'gemini-api://http://127.0.0.1:3426/models/';
   assert.deepEqual(rows, {
-    'magpie-plugin/auto/model.2': { label: 'Chosen (Magpie)', modelName: base + 'auto/model.2' },
-    'magpie-plugin/group/team A/v1.2+β': { label: 'Team (Magpie)', modelName: base + 'group/team%20A/v1.2%2B%CE%B2' },
-    'magpie-plugin/group/team%2Fblue': { label: 'Blue (Magpie)', modelName: base + 'group/team%252Fblue' },
-    'magpie-plugin/plain': { label: 'plain (Magpie)', modelName: base + 'plain' },
+    'magpie-agy-byom/auto/model.2': { label: 'Chosen (Magpie)', modelName: base + 'auto/model.2' },
+    'magpie-agy-byom/group/team A/v1.2+β': { label: 'Team (Magpie)', modelName: base + 'group/team%20A/v1.2%2B%CE%B2' },
+    'magpie-agy-byom/group/team%2Fblue': { label: 'Blue (Magpie)', modelName: base + 'group/team%252Fblue' },
+    'magpie-agy-byom/plain': { label: 'plain (Magpie)', modelName: base + 'plain' },
   });
 });
 
@@ -152,7 +153,6 @@ test('login profile selection respects zsh, bash, sh and an existing zsh profile
   for (const SHELL of ['/bin/zsh', '/bin/bash', '/bin/sh']) {
     const paths = getPaths(homeDir, { SHELL }, 'linux');
     assert.equal(paths.profilePath, profile(SHELL));
-    assert.equal(paths.zloginPath, paths.profilePath);
   }
 });
 
@@ -172,13 +172,19 @@ test('the shell preference manages one block and backup across reloads, leaving 
     const sync = autoConfigureShellHook => syncShellHookPreference({ homeDir, env, platform: 'linux', autoConfigureShellHook });
     await sync(false);
     assert.equal(existsSync(paths.backupsDir), false);
-    await sync(true);
-    await sync(true);
+    assert.equal((await sync(true)).profileUpdated, true);
+    assert.equal((await sync(true)).profileUpdated, false);
     assert.equal(readdirSync(paths.backupsDir).length, 1);
     assert.equal(existsSync(paths.enabledFile), true);
-    assert.equal(read(profile).split('# >>> magpie-agy-bridge >>>').length, 2);
-    await sync(false);
-    await sync(false);
+    assert.equal(read(profile).split('# >>> magpie-agy-byom >>>').length, 2);
+    env.SHELL = file === '.profile' ? '/bin/zsh' : '/bin/sh';
+    const moved = resolveLoginProfile(homeDir, env);
+    await sync(true);
+    assert.equal(read(profile), login);
+    assert.match(read(moved), /# >>> magpie-agy-byom >>>/);
+    assert.equal((await sync(false)).profileRestored, true);
+    assert.equal(existsSync(moved), false);
+    assert.equal((await sync(false)).rolledBack, false);
     assert.equal(read(profile), login);
     assert.equal(existsSync(paths.enabledFile), false);
     assert.equal(read(backup), 'existing');
@@ -206,7 +212,8 @@ function mockWindows(t, initial = {}) {
     assert.equal(options.shell, false);
     assert.equal(options.windowsHide, true);
     assert.equal(options.stdio, 'pipe');
-    const { action, changes } = JSON.parse(options.env.MAGPIE_BRIDGE_ENV_REQUEST);
+    assert.match(args.at(-1), /\$env:MAGPIE_AGY_BYOM_ENV_REQUEST\b/);
+    const { action, changes } = JSON.parse(options.env.MAGPIE_AGY_BYOM_ENV_REQUEST);
     assert.ok(['read', 'apply', 'restore'].includes(action));
     calls.push({ action, sync, script: args.at(-1) });
     if (action === 'apply') assert.ok(journal()?.instanceId, 'record the baseline before writing');
@@ -245,13 +252,15 @@ test('Windows journals raw expandable values and absent keys once, then restores
   assert.equal(paths.profilePath, null);
   for (const name of ['.profile', '.bash_profile', '.zlogin']) assert.equal(existsSync(join(options.homeDir, name)), false);
   assert.equal(existsSync(paths.settingsPath), false);
-  const next = { ...options, instanceId: '22222222-2222-4222-8222-222222222222' };
+  const next = { ...options, port: 4567, instanceId: '22222222-2222-4222-8222-222222222222' };
   await syncShellHookPreference(next);
   assert.equal(journal().instanceId, next.instanceId);
+  assert.equal(journal().entries.CLOUD_CODE_URL.previousApplied, undefined);
   assert.deepEqual(journal().entries.CLOUD_CODE_URL.baseline, initial.CLOUD_CODE_URL);
   assert.deepEqual(journal().entries.GOOGLE_GEMINI_BASE_URL.baseline, absent);
   cleanupWindowsEnvSync(options); // An old instance cannot tear down the replacement.
-  assert.deepEqual(current, { CLOUD_CODE_URL: bridgeValue, GOOGLE_GEMINI_BASE_URL: bridgeValue });
+  const replacement = stringValue('http://127.0.0.1:4567');
+  assert.deepEqual(current, { CLOUD_CODE_URL: replacement, GOOGLE_GEMINI_BASE_URL: replacement });
   await syncShellHookPreference({ ...next, autoConfigureShellHook: false });
   assert.deepEqual(current, initial);
   assert.equal(journal(), undefined);
@@ -305,6 +314,10 @@ test('Windows dry runs and pre-existing matching variables confer no ownership',
   assert.equal(journal(), undefined);
   await syncShellHookPreference(options);
   assert.ok(!Object.hasOwn(journal().entries, 'CLOUD_CODE_URL'));
+  const count = calls.length;
+  assert.equal((await rollbackBridge({ ...options, dryRun: true })).rolledBack, false);
+  assert.equal(calls.length, count);
+  assert.ok(journal());
   await rollbackBridge(options);
   assert.deepEqual(current, initial);
 });
@@ -366,16 +379,16 @@ async function serve(t, handler) {
 }
 
 async function sandbox(t) {
-  const homeDir = mkdtempSync(join(tmpdir(), 'magpie-bridge-test-'));
+  const homeDir = mkdtempSync(join(tmpdir(), 'magpie-agy-byom-test-'));
   t.after(() => rmSync(homeDir, { recursive: true, force: true }));
-  const paths = getPaths(homeDir, process.env, 'linux');
-  assert.equal(paths.bridgeDir, join(homeDir, '.config', 'magpie-agy-bridge'));
-  assert.equal(paths.zloginPath, paths.profilePath);
+  const env = { SHELL: '/bin/sh' };
+  const paths = getPaths(homeDir, env, 'linux');
+  assert.equal(paths.bridgeDir, join(homeDir, '.config', 'magpie-agy-byom'));
   assert.equal(paths.settingsPath, join(homeDir, '.gemini', 'antigravity', 'settings.json'));
   mkdirSync(dirname(paths.settingsPath), { recursive: true });
-  writeFileSync(paths.zloginPath, login);
+  writeFileSync(paths.profilePath, login);
   writeFileSync(paths.settingsPath, settingsText);
-  const existingBackups = [join(homeDir, '.agy-byom.bak'), `${paths.zloginPath}.agy-byom.bak`, `${paths.settingsPath}.agy-byom.bak`];
+  const existingBackups = [join(homeDir, '.agy-byom.bak'), `${paths.profilePath}.agy-byom.bak`, `${paths.settingsPath}.agy-byom.bak`];
   for (const path of existingBackups) writeFileSync(path, 'original backup');
   const checkBackups = () => {
     for (const path of existingBackups) assert.equal(read(path), 'original backup');
@@ -397,7 +410,7 @@ async function sandbox(t) {
     res.writeHead(404).end();
   });
   const magpieUrl = `http://127.0.0.1:${gatewayPort}`;
-  const options = { homeDir, platform: 'linux', port, magpieUrl, syncSettings: true, skipHealthCheck: true };
+  const options = { homeDir, env, platform: 'linux', port, magpieUrl, skipHealthCheck: true };
   return { homeDir, paths, options, health, checkBackups, bridgeUrl: `http://127.0.0.1:${port}` };
 }
 
@@ -416,152 +429,56 @@ async function resolveEnvironment({ homeDir, paths }, resolving = '1', aiCode = 
   return stdout.trimEnd().split('\n');
 }
 
-test('native takeover skips CLI sync even when empty, installs the hook and appears in doctor', async t => {
-  const { options, paths, homeDir } = await sandbox(t);
-  const native = JSON.stringify({ ...settings, magpieAgyBridgeConnected: true });
-  writeFileSync(paths.settingsPath, native);
-  const inode = statSync(paths.settingsPath).ino;
-  const calls = [];
-  const fetchImpl = async url => { calls.push(url); throw new Error('No catalog needed'); };
-  for (const dryRun of [true, false]) {
-    const result = await applyBridge({ ...options, dryRun, fetchImpl });
-    assert.equal(result.applied, !dryRun);
-    assert.equal(result.settingsUpdated, false);
-    assert.equal(result.settingsSkippedReason, 'managed-by-magpie-native-takeover');
-    assert.deepEqual(result.managedModelKeys, []);
-    assert.equal(existsSync(paths.enabledFile), !dryRun);
-    assert.equal(read(paths.settingsPath), native);
-  }
-  assert.deepEqual(calls, []);
-  const doctor = await runDoctor(options);
-  assert.equal(doctor.magpieNativeTakeover, true);
-  assert.equal(doctor.zloginHook, true);
-  await rollbackBridge({ platform: 'linux', homeDir, restoreBackup: true });
-  assert.equal(read(paths.zloginPath), login);
-  assert.equal(read(paths.settingsPath), native);
-  assert.equal(statSync(paths.settingsPath).ino, inode);
-});
-
-test('native takeover defers rollback of prior CLI rows until disconnect', async t => {
-  const { options, paths, homeDir } = await sandbox(t);
-  const { managedModelKeys } = await applyBridge(options);
-  const previous = read(paths.settingsPath);
-  const native = JSON.parse(previous);
-  native.magpieAgyBridgeConnected = true;
-  const rows = connect({ models: [{ id: 'provider/test', label: 'Renamed' }] })['customModelsConfig.customModels'];
-  Object.assign(native.customModelsConfig.customModels, rows);
-  const text = JSON.stringify(native);
-  writeFileSync(paths.settingsPath, text);
-  const applied = await applyBridge(options);
-  assert.equal(applied.settingsUpdated, false);
-  assert.equal(read(paths.settingsPath), text);
-  for (const dryRun of [true, false]) {
-    const result = await rollbackBridge({ platform: 'linux', homeDir, restoreBackup: true, dryRun });
-    assert.equal(result.settingsRestored, false);
-    assert.equal(result.settingsSkippedReason, 'managed-by-magpie-native-takeover');
-    assert.deepEqual(result.removedModelKeys, []);
-    assert.equal(read(paths.settingsPath), text);
-  }
-  assert.equal(read(paths.zloginPath), login);
-  assert.ok(!existsSync(paths.enabledFile));
-  // Simulate Magpie restoring the original values of its own merged keys.
-  writeFileSync(paths.settingsPath, previous);
-  const result = await rollbackBridge({ platform: 'linux', homeDir });
-  assert.deepEqual(result.removedModelKeys, managedModelKeys);
-  assert.deepEqual(JSON.parse(read(paths.settingsPath)), settings);
-  assert.ok(!existsSync(paths.stateFile));
-});
-
-test('a takeover during catalog fetch cannot be overwritten by a stale CLI sync', async t => {
-  const { options, paths } = await sandbox(t);
-  const native = JSON.stringify({ ...settings, magpieAgyBridgeConnected: true });
-  const fetchImpl = async () => {
-    writeFileSync(paths.settingsPath, native);
-    return Response.json({ data: [{ id: 'late' }] });
-  };
-  await assert.rejects(applyBridge({ ...options, fetchImpl }), /Concurrent edit of settings\.json/);
-  assert.equal(read(paths.settingsPath), native);
-  assert.equal(read(paths.zloginPath), login);
-  assert.ok(!existsSync(paths.enabledFile));
-});
-
-test('a hook-only apply during takeover preserves the original CLI rollback baseline', async t => {
-  const { options, homeDir, paths } = await sandbox(t);
-  rmSync(paths.settingsPath);
-  await applyBridge(options);
-  const installed = read(paths.settingsPath);
-  const native = JSON.stringify({ ...JSON.parse(installed), magpieAgyBridgeConnected: true });
-  writeFileSync(paths.settingsPath, native);
-  await applyBridge({ ...options, syncSettings: false });
-  await applyBridge(options);
-  await rollbackBridge({ platform: 'linux', homeDir, restoreBackup: true });
-  assert.equal(read(paths.settingsPath), native);
-  writeFileSync(paths.settingsPath, installed); // Simulate a clean Magpie disconnect.
-  await rollbackBridge({ platform: 'linux', homeDir, restoreBackup: true });
-  assert.ok(!existsSync(paths.settingsPath));
-});
-
-test('doctor reports unknown takeover for malformed settings without exposing their contents', async t => {
+test('doctor reports corrupt settings without disclosure and environment changes leave them untouched', async t => {
   const { options, paths } = await sandbox(t);
   const malformed = '{"private-fixture":';
   writeFileSync(paths.settingsPath, malformed);
+  const inode = statSync(paths.settingsPath).ino;
   const result = await runDoctor(options);
+  assert.equal(result.settingsPresent, true);
   assert.equal(result.magpieNativeTakeover, null);
   assert.doesNotMatch(JSON.stringify(result), /private-fixture/);
-  await assert.rejects(applyBridge(options), /Expected a JSON object in settings\.json/);
+  assert.ok(!existsSync(paths.bridgeDir));
+  await applyBridge(options);
+  await rollbackBridge(options);
   assert.equal(read(paths.settingsPath), malformed);
+  assert.equal(statSync(paths.settingsPath).ino, inode);
 });
 
-test('apply keeps private snapshots and repeated sync rolls back only managed edits', async t => {
-  const { homeDir, paths, options, checkBackups, bridgeUrl } = await sandbox(t);
+test('apply reuses a private profile backup and rollback preserves later edits', async t => {
+  const { paths, options, checkBackups } = await sandbox(t);
   const first = await applyBridge(options);
   assert.equal(first.applied, true);
   assert.equal(dirname(first.backupDir), paths.backupsDir);
-  if (process.platform !== 'win32') assert.equal(mode(first.backupDir), 0o700);
-  for (const [name, text] of [[basename(paths.profilePath), login], ['settings.json', settingsText]]) {
-    const file = join(first.backupDir, name);
-    if (process.platform !== 'win32') assert.equal(mode(file), 0o600);
-    assert.equal(read(file), text);
-  }
+  assert.deepEqual(readdirSync(first.backupDir).sort(), [basename(paths.profilePath), 'state.json']);
+  const profileBackup = join(first.backupDir, basename(paths.profilePath));
+  assert.equal(read(profileBackup), login);
   if (process.platform !== 'win32') {
-    assert.equal(mode(paths.envShFile), 0o600);
-    assert.equal(mode(paths.enabledFile), 0o600);
+    assert.equal(mode(first.backupDir), 0o700);
+    for (const path of [profileBackup, join(first.backupDir, 'state.json'), paths.envShFile, paths.enabledFile, paths.stateFile]) {
+      assert.equal(mode(path), 0o600);
+    }
   }
   assert.match(read(paths.envShFile), /ANTIGRAVITY_RESOLVING_ENVIRONMENT/);
   assert.match(read(paths.envShFile), /\/healthz/);
   assert.match(read(paths.envShFile), /AICODE_ENDPOINT_URL/);
   checkBackups();
-  const initialLogin = read(paths.zloginPath);
+  const initialLogin = read(paths.profilePath);
   assert.ok(initialLogin.startsWith(login));
-  assert.match(initialLogin, /magpie-agy-bridge\/env\.sh/);
-  const second = await applyBridge(options);
-  assert.notEqual(first.backupDir, second.backupDir);
-  assert.equal(read(paths.zloginPath), initialLogin);
-  assert.equal(initialLogin.split('# >>> magpie-agy-bridge >>>').length, 2);
-  assert.equal(initialLogin.split('# <<< magpie-agy-bridge <<<').length, 2);
-  const edited = JSON.parse(read(paths.settingsPath));
-  assert.deepEqual(edited.appearance, settings.appearance);
-  assert.equal(edited.customModelsConfig.unrelated, true);
-  const entries = edited.customModelsConfig.customModels;
-  assert.deepEqual(entries.existing, settings.customModelsConfig.customModels.existing);
-  assert.ok(first.managedModelKeys.length >= 2);
-  assert.deepEqual(Object.keys(entries).sort(), ['existing', ...first.managedModelKeys].sort());
-  for (const key of first.managedModelKeys) assert.ok(entries[key].modelName.includes(bridgeUrl));
-  checkBackups();
-
-  // Edits made after activation must survive a rollback.
-  edited.appearance.theme = 'light';
-  entries.later = { label: 'Added later', modelName: 'gemini-api://later' };
-  writeFileSync(paths.settingsPath, JSON.stringify(edited));
-  writeFileSync(paths.zloginPath, `${initialLogin}\n# user edit\n`);
-  await rollbackBridge({ platform: 'linux', homeDir });
+  assert.match(initialLogin, /magpie-agy-byom\/env\.sh/);
+  assert.equal(initialLogin.split('# >>> magpie-agy-byom >>>').length, 2);
+  assert.equal(initialLogin.split('# <<< magpie-agy-byom <<<').length, 2);
+  const second = await applyBridge({ ...options, port: 4567 });
+  assert.equal(second.backupDir, null);
+  assert.match(read(paths.envShFile), /127\.0\.0\.1:4567/);
+  assert.deepEqual(readdirSync(paths.backupsDir), [basename(first.backupDir)]);
+  assert.equal(read(paths.profilePath), initialLogin);
+  writeFileSync(paths.profilePath, `${initialLogin}\n# user edit\n`);
+  await rollbackBridge({ ...options, restoreBackup: true });
   assert.ok(!existsSync(paths.enabledFile));
-  const restoredLogin = read(paths.zloginPath);
-  assert.ok(restoredLogin.startsWith(login));
-  assert.match(restoredLogin, /# user edit/);
-  assert.doesNotMatch(restoredLogin, /magpie-agy-bridge/);
-  for (const key of first.managedModelKeys) delete entries[key];
-  assert.deepEqual(JSON.parse(read(paths.settingsPath)), edited);
+  assert.ok(!existsSync(paths.stateFile));
+  assert.equal(read(paths.profilePath), `${login}\n# user edit\n`);
+  assert.equal(read(paths.settingsPath), settingsText);
   checkBackups();
 });
 
@@ -570,7 +487,7 @@ test('the hook requires app resolution, enabled flag and a healthy bridge, and s
 }, async t => {
   const box = await sandbox(t);
   const { options, health, paths } = box;
-  await applyBridge({ ...options, syncSettings: false });
+  await applyBridge(options);
   const untouched = ['previous-cloud', 'previous-gemini', oldEndpoint];
   const active = [box.bridgeUrl, box.bridgeUrl];
   assert.deepEqual(await resolveEnvironment(box, '0'), untouched);
@@ -586,78 +503,58 @@ test('the hook requires app resolution, enabled flag and a healthy bridge, and s
   assert.equal(read(paths.settingsPath), settingsText);
 });
 
-test('doctor only observes state and exact rollback uses the first snapshot across repeated installs', async t => {
-  const { homeDir, paths, options } = await sandbox(t);
+test('doctor detects native ownership even with no models and rollback verifies the original profile snapshot', async t => {
+  const { paths, options } = await sandbox(t);
   const before = await runDoctor(options);
   assert.equal(before.bridgeReachable, true);
   assert.equal(before.magpieReachable, true);
   assert.equal(before.modelCount, 2);
   assert.equal(before.magpieNativeTakeover, false);
   assert.equal(before.enabled, false);
-  assert.equal(before.zloginHook, false);
+  assert.equal(before.profileHook, false);
   assert.ok(!existsSync(paths.bridgeDir));
-  await applyBridge(options);
+
+  const native = JSON.stringify({ magpieAgyByomConnected: true, customModelsConfig: { customModels: {} } });
+  writeFileSync(paths.settingsPath, native);
+  const inode = statSync(paths.settingsPath).ino;
+  const { backupDir } = await applyBridge(options);
   await applyBridge(options);
   const after = await runDoctor(options);
+  assert.equal(after.magpieNativeTakeover, true);
   assert.equal(after.enabled, true);
-  assert.equal(after.zloginHook, true);
-  await rollbackBridge({ platform: 'linux', homeDir, dryRun: true });
+  assert.equal(after.profileHook, true);
+  assert.equal((await rollbackBridge({ ...options, dryRun: true })).rolledBack, false);
   assert.ok(existsSync(paths.enabledFile));
-  await rollbackBridge({ platform: 'linux', homeDir, restoreBackup: true });
-  assert.equal(read(paths.zloginPath), login);
-  assert.equal(read(paths.settingsPath), settingsText);
+
+  const backup = join(backupDir, basename(paths.profilePath));
+  writeFileSync(backup, 'corrupt');
+  const restore = () => rollbackBridge({ ...options, restoreBackup: true });
+  await assert.rejects(restore(), /Backup checksum mismatch/);
+  assert.ok(!existsSync(paths.enabledFile));
+  assert.ok(existsSync(paths.stateFile));
+  writeFileSync(backup, login);
+  assert.equal((await restore()).profileRestored, true);
+  assert.equal(read(paths.profilePath), login);
+  assert.equal(read(paths.settingsPath), native);
+  assert.equal(statSync(paths.settingsPath).ino, inode);
 });
 
-for (const refill of [false, true]) {
-  test(`exact rollback restores settings bytes or absence after an empty catalog${refill ? ' and refill' : ''}`, async t => {
-    for (const original of [null, '{ "theme" : "custom" }\n']) {
-      const { homeDir, paths, options } = await sandbox(t);
-      if (original === null) rmSync(paths.settingsPath);
-      else writeFileSync(paths.settingsPath, original);
-      const sync = data => applyBridge({ ...options, fetchImpl: async () => Response.json({ data }) });
-      assert.equal((await sync([{ id: 'one.2' }])).managedModelKeys.length, 1);
-      assert.equal((await sync([])).managedModelKeys.length, 0);
-      if (refill) assert.equal((await sync([{ id: 'second' }])).managedModelKeys.length, 1);
-      await rollbackBridge({ platform: 'linux', homeDir, restoreBackup: true });
-      if (original === null) assert.ok(!existsSync(paths.settingsPath));
-      else assert.equal(read(paths.settingsPath), original);
-    }
-  });
-}
-
-test('an empty catalog preserves unrelated settings edits during rollback', async t => {
-  const { homeDir, paths, options } = await sandbox(t);
-  writeFileSync(paths.settingsPath, '{"theme":"dark"}');
-  await applyBridge(options);
-  const edited = JSON.parse(read(paths.settingsPath));
-  edited.theme = 'light';
-  writeFileSync(paths.settingsPath, JSON.stringify(edited));
-  await applyBridge({ ...options, fetchImpl: async () => Response.json({ data: [] }) });
-  await rollbackBridge({ platform: 'linux', homeDir, restoreBackup: true });
-  assert.deepEqual(JSON.parse(read(paths.settingsPath)), { theme: 'light' });
-});
-
-test('rollback respects manual edits even to a previously managed model', async t => {
-  const { homeDir, paths, options } = await sandbox(t);
-  const { managedModelKeys } = await applyBridge(options);
-  const edited = JSON.parse(read(paths.settingsPath));
-  const [changed, other] = managedModelKeys;
-  edited.customModelsConfig.customModels[changed].label = 'Personal label';
-  writeFileSync(paths.settingsPath, JSON.stringify(edited));
-  await rollbackBridge({ platform: 'linux', homeDir, restoreBackup: true });
-  const { customModels } = JSON.parse(read(paths.settingsPath)).customModelsConfig;
-  assert.equal(customModels[changed].label, 'Personal label');
-  assert.ok(!Object.hasOwn(customModels, other));
-});
-
-test('dry run and failed health check leave login, settings and backups untouched', async t => {
+test('dry runs, unhealthy endpoints and concurrent edits cannot commit a partial installation', async t => {
   const { options, paths, health, checkBackups } = await sandbox(t);
   health.ok = false;
-  await applyBridge({ ...options, dryRun: true, skipHealthCheck: false });
-  await assert.rejects(applyBridge({ ...options, skipHealthCheck: false }));
-  assert.equal(read(paths.zloginPath), login);
+  const preview = await applyBridge({ ...options, dryRun: true, skipHealthCheck: false });
+  assert.equal(preview.applied, false);
+  assert.equal(preview.profileUpdated, true);
+  await assert.rejects(applyBridge({ ...options, skipHealthCheck: false }), /No healthy bridge/);
+  assert.equal(read(paths.profilePath), login);
+  assert.ok(!existsSync(paths.bridgeDir));
+
+  // Interleave another writer at the cancellation check between planning and committing.
+  const edited = `${login}# user edit\n`;
+  const signal = { throwIfAborted() { writeFileSync(paths.profilePath, edited); } };
+  await assert.rejects(applyBridge({ ...options, signal }), /Concurrent edit of \.profile/);
+  assert.equal(read(paths.profilePath), edited);
+  for (const file of [paths.envShFile, paths.stateFile, paths.enabledFile]) assert.ok(!existsSync(file));
   assert.equal(read(paths.settingsPath), settingsText);
-  assert.ok(!existsSync(paths.enabledFile));
-  assert.ok(!existsSync(paths.backupsDir));
   checkBackups();
 });

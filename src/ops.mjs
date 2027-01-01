@@ -8,17 +8,15 @@ import { promisify } from 'node:util'
 import { loadConfig, DEFAULT_CONFIG, isLoopback } from './config.mjs'
 import { fetchMagpieModels } from './catalog.mjs'
 
-const OPEN = '# >>> magpie-agy-bridge >>>'
-const CLOSE = '# <<< magpie-agy-bridge <<<'
+const OPEN = '# >>> magpie-agy-byom >>>'
+const CLOSE = '# <<< magpie-agy-byom <<<'
 const HOOK = `${OPEN}
-if [ -r "$HOME/.config/magpie-agy-bridge/env.sh" ]; then
-  . "$HOME/.config/magpie-agy-bridge/env.sh"
+if [ -r "$HOME/.config/magpie-agy-byom/env.sh" ]; then
+  . "$HOME/.config/magpie-agy-byom/env.sh"
 fi
 ${CLOSE}
 `
-const PREFIX = 'magpie-bridge/'
-const NATIVE_TAKEOVER = 'managed-by-magpie-native-takeover'
-const managedByMagpie = settings => settings.magpieAgyBridgeConnected === true
+const managedByMagpie = settings => settings.magpieAgyByomConnected === true
 const digest = text => text === null ? null : createHash('sha256').update(text).digest('hex')
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const json = value => JSON.stringify(value, null, 2) + '\n'
@@ -35,7 +33,7 @@ export function resolveLoginProfile(homeDir, env = process.env) {
 }
 
 export function getPaths(homeDir = os.homedir(), env = process.env, platform) {
-  const bridgeDir = path.join(homeDir, '.config', 'magpie-agy-bridge')
+  const bridgeDir = path.join(homeDir, '.config', 'magpie-agy-byom')
   const profilePath = platform === 'win32' ? null : resolveLoginProfile(homeDir, env)
   return {
     bridgeDir,
@@ -44,7 +42,6 @@ export function getPaths(homeDir = os.homedir(), env = process.env, platform) {
     envShFile: path.join(bridgeDir, 'env.sh'),
     stateFile: path.join(bridgeDir, 'state.json'),
     profilePath,
-    zloginPath: profilePath, // Compatibility with callers of the original zsh-only API.
     settingsPath: path.join(homeDir, '.gemini', 'antigravity', 'settings.json'),
   }
 }
@@ -64,9 +61,9 @@ async function healthy(origin, fetchImpl) {
 
 function environmentScript(origin) {
   // curl -q ignores user curlrc. Refuse redirects, proxying, and partial timeouts.
-  return `# Sourced by the magpie-agy-bridge login block.
+  return `# Sourced by the magpie-agy-byom login block.
 if [ "\${ANTIGRAVITY_RESOLVING_ENVIRONMENT:-}" = 1 ] &&
-   [ -f "$HOME/.config/magpie-agy-bridge/enabled" ] &&
+   [ -f "$HOME/.config/magpie-agy-byom/enabled" ] &&
    [ "$(command curl -q -fsS --max-time 0.5 --noproxy '*' -o /dev/null -w '%{http_code}' '${origin}/healthz' 2>/dev/null || printf failed)" = 200 ]; then
   export CLOUD_CODE_URL="${origin}"
   export GOOGLE_GEMINI_BASE_URL="${origin}"
@@ -135,20 +132,20 @@ function commit(changes) {
   }
 }
 
-function readState(file) {
-  const snap = snapshot(file)
+function readState(paths) {
+  const snap = snapshot(paths.stateFile)
   const state = parseObject(snap)
-  if (snap.text !== null && (state.version !== 1 || !isRecord(state.managedModelHashes) || !isRecord(state.files))) {
+  const record = paths.profilePath ? state.profile : state.windowsEnv
+  if (snap.text !== null && (state.version !== 1 || !isRecord(record))) {
     throw new Error('Unsupported bridge state. Check the private backups before continuing.')
   }
   return { snap, state }
 }
 
 // A later host can inherit a different SHELL. Limit saved names to known profiles.
-// Version 1 originally recorded only a zlogin snapshot.
 function installedProfile(paths, state) {
-  if (!state.files?.zlogin) return paths.profilePath
-  const name = state.profile ?? '.zlogin'
+  if (!state.profile) return paths.profilePath
+  const { name } = state.profile
   if (!['.zlogin', '.bash_profile', '.profile'].includes(name)) throw new Error('Invalid login profile in bridge state.')
   return path.join(path.dirname(paths.profilePath), name)
 }
@@ -164,62 +161,14 @@ function stripHook(text, separator) {
   return text.slice(0, separator && !tail && index > 0 ? index - 1 : index) + tail
 }
 
-function modelRows(settings, create) {
-  if (create && !Object.hasOwn(settings, 'customModelsConfig')) settings.customModelsConfig = {}
-  const config = settings.customModelsConfig
-  if (config === undefined) return {}
-  if (!isRecord(config)) throw new Error('Expected customModelsConfig to be an object.')
-  if (create && !Object.hasOwn(config, 'customModels')) config.customModels = {}
-  if (config.customModels === undefined) return {}
-  if (!isRecord(config.customModels)) throw new Error('Expected customModels to be an object.')
-  return config.customModels
-}
-
-function removeOwned(rows, state) {
-  const removed = []
-  for (const [key, hash] of Object.entries(state.managedModelHashes ?? {})) {
-    if (!key.startsWith(PREFIX) || !Object.hasOwn(rows, key) || digest(JSON.stringify(rows[key])) !== hash) continue
-    delete rows[key]
-    removed.push(key)
+function saveProfile(dir, login, newLogin, separator) {
+  const name = path.basename(login.file)
+  if (login.text !== null) {
+    writeFileSync(path.join(dir, name), login.text, { flag: 'wx', mode: 0o600 })
   }
-  return removed
-}
-
-function pruneContainers(settings, state) {
-  const config = settings.customModelsConfig
-  if (state.createdModels && !Object.keys(config.customModels).length) delete config.customModels
-  if (state.createdConfig && !Object.keys(config).length) delete settings.customModelsConfig
-}
-
-function syncModels(snap, settings, state, models, origin) {
-  const createdConfig = state.createdConfig || settings.customModelsConfig === undefined
-  const createdModels = state.createdModels || settings.customModelsConfig?.customModels === undefined
-  const rows = modelRows(settings, true)
-  const removed = removeOwned(rows, state)
-  const hashes = {}
-  for (const { id, displayName } of models) {
-    const key = PREFIX + id
-    if (Object.hasOwn(rows, key)) continue // Existing or individually edited row.
-    const wireId = id.split('/').map(encodeURIComponent).join('/')
-    const row = { label: `${displayName || id} (Magpie)`, modelName: `gemini-api://${origin}/models/${wireId}` }
-    rows[key] = row
-    hashes[key] = digest(JSON.stringify(row))
-  }
-  if (Object.keys(hashes).length) return { text: json(settings), hashes, createdConfig, createdModels }
-  if (removed.length) pruneContainers(settings, state)
-  return { text: removed.length ? json(settings) : snap.text, hashes }
-}
-
-function saveSnapshot(dir, snap, next, previous) {
-  if (snap.text !== null) {
-    writeFileSync(path.join(dir, path.basename(snap.file)), snap.text, { flag: 'wx', mode: 0o600 })
-  }
-  const sha256 = digest(snap.text)
-  // Carry the first clean baseline through repeated applies. Once the user edits
-  // a file, subsequent rollbacks must work selectively instead of rewinding it.
-  const baseline = !previous ? { dir, sha256, mode: snap.mode }
-    : previous.appliedSha256 === sha256 ? previous.baseline : null
-  return { sha256, appliedSha256: digest(next), baseline }
+  // A block left without its state is removable, but is not a clean restore point.
+  const baseline = login.text?.includes(HOOK) ? null : { dir, sha256: digest(login.text), mode: login.mode }
+  return { name, separator, appliedSha256: digest(newLogin), baseline }
 }
 
 const WINDOWS_INSTANCE = randomUUID()
@@ -234,7 +183,7 @@ const sameValue = (a, b) => a.existed === b.existed && a.kind === b.kind && a.va
 const WINDOWS_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$request = $env:MAGPIE_BRIDGE_ENV_REQUEST | ConvertFrom-Json
+$request = $env:MAGPIE_AGY_BYOM_ENV_REQUEST | ConvertFrom-Json
 function Read-Value($name) {
   $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
   try {
@@ -305,7 +254,7 @@ function windowsRequest({ homeDir, execFileImpl, execFileSyncImpl, signal }, req
   const args = ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_SCRIPT]
   const options = {
     encoding: 'utf8', shell: false, windowsHide: true, stdio: 'pipe', timeout: useSync ? 1800 : 3000,
-    env: { ...process.env, MAGPIE_BRIDGE_ENV_REQUEST: JSON.stringify(request) },
+    env: { ...process.env, MAGPIE_AGY_BYOM_ENV_REQUEST: JSON.stringify(request) },
   }
   const failed = () => { throw new Error('Could not update or read the Windows user environment. Run doctor and retry.') }
   const parse = output => {
@@ -371,6 +320,31 @@ async function planWindowsEnv(options, state, origin) {
   return { journal: { instanceId: options.instanceId, entries }, changes }
 }
 
+async function applyWindowsEnv(options, { snap, state }, origin) {
+  const { journal, changes } = await planWindowsEnv(options, state, origin)
+  options.signal?.throwIfAborted()
+  privateDirectory(path.dirname(snap.file))
+  // Persist the first raw baseline and owner before the first HKCU mutation.
+  const next = { version: 1, windowsEnv: journal }
+  const text = json(next)
+  commit([[snap, text, 0o600]])
+  const updates = Object.entries(changes)
+  if (updates.length) {
+    // Windows can report writable files as 0666 even when created with 0600.
+    const changingPort = updates.some(([name]) => journal.entries[name].previousApplied)
+    const pending = changingPort ? { ...snapshot(snap.file), text } : null
+    const after = await windowsRequest(options, { action: 'apply', changes })
+    if (updates.some(([name, change]) => !sameValue(after[name], change.target))) {
+      throw new Error('Windows environment changed during setup. Run doctor and retry.')
+    }
+    if (pending) {
+      for (const [name] of updates) delete journal.entries[name].previousApplied
+      replace(pending, json(next), 0o600)
+    }
+  }
+  return Object.keys(journal.entries).length > 0
+}
+
 function restoreWindowsEnv(options, { snap, state }, sync) {
   const entries = Object.entries(windowsEntries(state))
   function request(payload, next) {
@@ -391,9 +365,7 @@ function restoreWindowsEnv(options, { snap, state }, sync) {
           throw new Error('Windows environment restoration is incomplete. Retry rollback.')
         }
       }
-      const { windowsEnv, ...remaining } = state
-      const keep = state.settingsManaged || state.files.zlogin || Object.keys(state.managedModelHashes).length
-      replace(snap, keep ? json(remaining) : null, 0o600)
+      replace(snap, null)
       return true
     })
   }
@@ -407,7 +379,7 @@ export function cleanupWindowsEnvSync({
 } = {}) {
   if (platform !== 'win32') return false
   const paths = getPaths(path.resolve(homeDir), {}, platform)
-  const saved = readState(paths.stateFile)
+  const saved = readState(paths)
   if (saved.state.windowsEnv?.instanceId !== instanceId) return false
   return restoreWindowsEnv({ homeDir, execFileSyncImpl }, saved, true)
 }
@@ -415,199 +387,111 @@ export function cleanupWindowsEnvSync({
 function loginPlan(paths, state, origin) {
   const previousProfile = installedProfile(paths, state)
   const moving = previousProfile !== paths.profilePath
-  const previousLogin = moving ? undefined : state.files?.zlogin
+  const previous = moving ? null : state.profile
   const login = snapshot(paths.profilePath)
   const script = snapshot(paths.envShFile)
   const enabled = snapshot(paths.enabledFile)
-  const separatorOwned = state.separator && previousLogin?.appliedSha256 === digest(login.text)
+  const separatorOwned = previous?.separator && previous.appliedSha256 === digest(login.text)
   const original = stripHook(login.text, separatorOwned) ?? ''
   const installed = login.text?.includes(HOOK)
   const separator = installed ? !!separatorOwned : !!original && !original.endsWith('\n')
   const newLogin = installed ? login.text : original + (separator ? '\n' : '') + HOOK
   return {
-    login, newLogin, separator, previousLogin,
-    installed: installed && !!previousLogin,
+    login, newLogin, separator, installed: installed && !!previous,
     updateScript: [script, environmentScript(origin), 0o600],
     enable: [enabled, '1\n', 0o600],
-    oldHook: moving ? removeHook(previousProfile, state, paths.backupsDir) : null,
+    oldHook: moving ? removeHook(previousProfile, state.profile, paths.backupsDir) : null,
   }
 }
 
 export async function applyBridge({
   homeDir = os.homedir(), env = process.env, port = DEFAULT_CONFIG.port, host = DEFAULT_CONFIG.host,
-  syncSettings = false, dryRun = false, skipHealthCheck = false,
-  magpieUrl = DEFAULT_CONFIG.magpieUrl, fetchImpl = fetch,
+  dryRun = false, skipHealthCheck = false, fetchImpl = fetch,
   platform = process.platform, execFileImpl, execFileSyncImpl, instanceId = WINDOWS_INSTANCE, signal,
 } = {}) {
-  const config = loadConfig({ host, port, magpieUrl }, {})
-  const origin = bridgeOrigin(config)
+  const origin = bridgeOrigin(loadConfig({ host, port }, {}))
   if (!dryRun && !skipHealthCheck && !(await healthy(origin, fetchImpl))) {
     throw new Error(`No healthy bridge at ${origin}/healthz. Start the bridge with the same host and port, then retry apply.`)
   }
   const paths = getPaths(path.resolve(homeDir), env, platform)
-  const { snap, state } = readState(paths.stateFile)
+  const saved = readState(paths)
   const windows = platform === 'win32'
-  const profile = windows ? null : loginPlan(paths, state, origin)
-  const settings = syncSettings ? snapshot(paths.settingsPath) : null
-  const object = syncSettings ? parseObject(settings) : null
-  const skipSync = syncSettings && managedByMagpie(object)
-  const shouldSync = syncSettings && !skipSync
-  let sync = {
-    text: settings?.text, hashes: state.managedModelHashes ?? {},
-    createdConfig: state.createdConfig, createdModels: state.createdModels,
-  }
-  if (shouldSync) {
-    const models = await fetchMagpieModels(config.magpieUrl, { fetchImpl }).catch(() => {
-      throw new Error('Unable to read the Magpie catalog. Check --magpie-url and run doctor.')
-    })
-    sync = syncModels(settings, object, state, models, origin)
-  }
-  const { text: newSettings, hashes, createdConfig, createdModels } = sync
   const result = {
     applied: !dryRun, backupDir: null, envShPath: windows ? null : paths.envShFile,
-    zloginUpdated: !!profile && profile.newLogin !== profile.login.text, settingsUpdated: newSettings !== settings?.text,
-    managedModelKeys: Object.keys(hashes), dryRun,
+    profileUpdated: false, dryRun,
   }
-  if (skipSync) result.settingsSkippedReason = NATIVE_TAKEOVER
-  if (dryRun) return result
-
-  // Host reloads need no new snapshot. A changed port affects only the script.
-  if (!syncSettings && profile?.installed) {
-    commit([profile.updateScript, profile.enable])
+  if (windows) {
+    if (!dryRun) {
+      const options = { homeDir, execFileImpl, execFileSyncImpl, instanceId, signal }
+      result.windowsEnvApplied = await applyWindowsEnv(options, saved, origin)
+    }
     return result
   }
 
-  const options = { homeDir, execFileImpl, execFileSyncImpl, instanceId, signal }
-  const registry = windows && await planWindowsEnv(options, state, origin)
+  const { login, newLogin, separator, installed, updateScript, enable, oldHook } = loginPlan(paths, saved.state, origin)
+  result.profileUpdated = newLogin !== login.text
+  if (dryRun) return result
   signal?.throwIfAborted()
+  // Host reloads reuse the first snapshot. A changed port affects only the script.
+  if (installed) {
+    commit([updateScript, enable])
+    return result
+  }
+
   privateDirectory(paths.bridgeDir)
-  if (profile || shouldSync) {
-    privateDirectory(paths.backupsDir)
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-    result.backupDir = mkdtempSync(path.join(paths.backupsDir, stamp + '-'))
-  }
-  const dir = result.backupDir
-  // An empty catalog removes the last row but does not end this installation.
-  // Keep the same restoration baseline until rollback, even across empty syncs.
-  const hadSync = state.settingsManaged || !!state.managedModelKeys?.length
-  const settingsBackup = shouldSync
-    ? saveSnapshot(dir, settings, newSettings, hadSync ? state.files.settings : null)
-    : state.files?.settings
-  const next = {
-    version: 1, backupDir: dir ?? state.backupDir, createdConfig, createdModels,
-    settingsManaged: hadSync || result.settingsUpdated,
-    managedModelKeys: result.managedModelKeys, managedModelHashes: hashes,
-    files: { settings: settingsBackup },
-  }
-  const changes = []
-  if (profile) {
-    const { login, newLogin, previousLogin, oldHook } = profile
-    next.profile = path.basename(login.file)
-    next.separator = profile.separator
-    next.files.zlogin = saveSnapshot(dir, login, newLogin, previousLogin)
-    changes.push(profile.updateScript, [login, newLogin])
-    if (oldHook) changes.push(oldHook)
-  }
-  if (dir) writeFileSync(path.join(dir, 'state.json'), json(next), { flag: 'wx', mode: 0o600 })
-  if (result.settingsUpdated) {
-    mkdirSync(path.dirname(settings.file), { recursive: true, mode: 0o700 })
-    changes.push([settings, newSettings])
-  }
-  // Persist the first raw baseline and owner before the first HKCU mutation.
-  if (registry) next.windowsEnv = registry.journal
-  changes.push([snap, json(next), 0o600])
-  if (profile) changes.push(profile.enable)
+  privateDirectory(paths.backupsDir)
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const dir = mkdtempSync(path.join(paths.backupsDir, stamp + '-'))
+  const next = json({ version: 1, profile: saveProfile(dir, login, newLogin, separator) })
+  writeFileSync(path.join(dir, 'state.json'), next, { flag: 'wx', mode: 0o600 })
+  const changes = [updateScript, [login, newLogin]]
+  if (oldHook) changes.push(oldHook)
+  changes.push([saved.snap, next, 0o600], enable)
   commit(changes)
-  if (registry) {
-    const updates = Object.entries(registry.changes)
-    if (updates.length) {
-      const after = await windowsRequest(options, { action: 'apply', changes: registry.changes })
-      if (updates.some(([name, change]) => !sameValue(after[name], change.target))) {
-        throw new Error('Windows environment changed during setup. Run doctor and retry.')
-      }
-      if (updates.some(([name]) => registry.journal.entries[name].previousApplied)) {
-        const previous = { ...snapshot(paths.stateFile), text: json(next) }
-        for (const [name] of updates) delete registry.journal.entries[name].previousApplied
-        replace(previous, json(next), 0o600)
-      }
-    }
-    result.windowsEnvApplied = Object.keys(registry.journal.entries).length > 0
-  }
+  result.backupDir = dir
   return result
 }
 
-function restoredChange(snap, record, backupsDir, restoreBackup, next) {
+function removeHook(file, record, backupsDir, restoreBackup = false) {
+  const login = snapshot(file)
+  const unchanged = !!record && record.appliedSha256 === digest(login.text)
+  const clean = stripHook(login.text, unchanged && record.separator)
+  if (clean === login.text) return null
   const base = record?.baseline
-  if (base && digest(snap.text) === record.appliedSha256) {
-    if (base.sha256 === null) return [snap, null]
+  if (unchanged && base) {
+    if (base.sha256 === null) return [login, null]
     if (restoreBackup) {
       if (path.dirname(base.dir) !== backupsDir) throw new Error('Invalid backup location in bridge state.')
-      const backup = snapshot(path.join(base.dir, path.basename(snap.file)))
+      const backup = snapshot(path.join(base.dir, path.basename(file)))
       if (digest(backup.text) !== base.sha256) throw new Error('Backup checksum mismatch. Retry rollback without --restore-backup.')
-      return [snap, backup.text, base.mode]
+      return [login, backup.text, base.mode]
     }
   }
-  return [snap, next]
-}
-
-function removeHook(file, state, backupsDir, restoreBackup = false) {
-  const login = snapshot(file)
-  const record = state.files?.zlogin
-  const separatorOwned = state.separator && record?.appliedSha256 === digest(login.text)
-  const clean = stripHook(login.text, separatorOwned)
-  if (clean === login.text) return null
-  return restoredChange(login, record, backupsDir, restoreBackup, clean)
+  return [login, clean]
 }
 
 export async function rollbackBridge({
-  homeDir = os.homedir(), env = process.env, restoreBackup = false, dryRun = false, hookOnly = false,
+  homeDir = os.homedir(), env = process.env, restoreBackup = false, dryRun = false,
   platform = process.platform, execFileImpl, execFileSyncImpl, signal,
 } = {}) {
   const paths = getPaths(path.resolve(homeDir), env, platform)
-  const windows = platform === 'win32'
-  // Disable first. Even an unreadable settings file must not leave routing on.
-  let disabled = false
-  if (windows) {
-    const saved = readState(paths.stateFile)
-    if (saved.state.windowsEnv && !dryRun) {
-      disabled = await restoreWindowsEnv({ homeDir, execFileImpl, execFileSyncImpl, signal }, saved, false)
-    }
-  } else {
-    const enabled = snapshot(paths.enabledFile)
-    disabled = enabled.text !== null
-    if (!dryRun && disabled) replace(enabled, null)
+  if (platform === 'win32') {
+    const saved = readState(paths)
+    const rolledBack = !dryRun && !!saved.state.windowsEnv
+    if (rolledBack) await restoreWindowsEnv({ homeDir, execFileImpl, execFileSyncImpl, signal }, saved, false)
+    return { rolledBack, profileRestored: false, dryRun }
   }
-  const { snap, state } = readState(paths.stateFile)
-  const hook = !windows && removeHook(installedProfile(paths, state), state, paths.backupsDir, restoreBackup)
+
+  // Disable first, even if a damaged state or edited block prevents removal.
+  const enabled = snapshot(paths.enabledFile)
+  const disabled = enabled.text !== null
+  if (!dryRun && disabled) replace(enabled, null)
+  const { snap, state } = readState(paths)
+  const hook = removeHook(installedProfile(paths, state), state.profile, paths.backupsDir, restoreBackup)
   const changes = hook ? [hook] : []
-  let removedModelKeys = []
-  let settingsRestored = false
-  const hasRows = !!Object.keys(state.managedModelHashes ?? {}).length
-  const pendingSettings = hasRows || state.settingsManaged
-  let skipSettings = false
-  if (pendingSettings && !hookOnly) {
-    const settings = snapshot(paths.settingsPath)
-    const object = parseObject(settings)
-    skipSettings = managedByMagpie(object)
-    if (!skipSettings) {
-      if (hasRows) removedModelKeys = removeOwned(modelRows(object, false), state)
-      if (removedModelKeys.length) pruneContainers(object, state)
-      const text = removedModelKeys.length ? json(object) : settings.text
-      const change = restoredChange(settings, state.files?.settings, paths.backupsDir, restoreBackup, text)
-      settingsRestored = change[1] !== settings.text
-      if (settingsRestored) changes.push(change)
-    }
-  }
-  // Automatic hook removal must preserve any pending CLI rollback and its baseline.
-  if (!skipSettings && !(hookOnly && pendingSettings) && snap.text !== null) changes.push([snap, null])
-  const rolledBack = disabled || changes.length > 0
+  if (snap.text !== null) changes.push([snap, null])
   if (!dryRun) commit(changes)
-  const result = {
-    rolledBack: !dryRun && rolledBack, zloginRestored: !!hook,
-    settingsRestored, removedModelKeys, dryRun,
-  }
-  if (skipSettings) result.settingsSkippedReason = NATIVE_TAKEOVER
-  return result
+  return { rolledBack: !dryRun && (disabled || changes.length > 0), profileRestored: !!hook, dryRun }
 }
 
 export async function syncShellHookPreference({
@@ -616,9 +500,9 @@ export async function syncShellHookPreference({
   platform = process.platform, execFileImpl, execFileSyncImpl, instanceId, signal,
 } = {}) {
   const context = { homeDir, env, platform, execFileImpl, execFileSyncImpl, signal }
-  if (autoConfigureShellHook === false) return rollbackBridge({ ...context, hookOnly: true })
+  if (autoConfigureShellHook === false) return rollbackBridge(context)
   if (autoConfigureShellHook !== true) throw new TypeError('autoConfigureShellHook must be a boolean.')
-  return applyBridge({ ...context, instanceId, port, host, syncSettings: false, skipHealthCheck, fetchImpl })
+  return applyBridge({ ...context, instanceId, port, host, skipHealthCheck, fetchImpl })
 }
 
 export async function runDoctor({
@@ -632,7 +516,9 @@ export async function runDoctor({
     fetchMagpieModels(config.magpieUrl, { fetchImpl }).catch(() => null),
     healthy(bridgeOrigin(config), fetchImpl),
   ])
-  const present = file => !!lstatSync(file, { throwIfNoEntry: false })
+  const present = file => {
+    try { return !!lstatSync(file, { throwIfNoEntry: false }) } catch { return null }
+  }
   // A malformed or unreadable file leaves ownership unknown. Other checks
   // remain useful, and diagnostics must never echo excerpts from settings.
   let magpieNativeTakeover = null
@@ -641,7 +527,7 @@ export async function runDoctor({
   let windowsEnvApplied = false, windowsEnvStale = false
   if (windows) {
     try {
-      const entries = Object.entries(windowsEntries(readState(paths.stateFile).state))
+      const entries = Object.entries(windowsEntries(readState(paths).state))
       if (entries.length) {
         const current = await windowsRequest({ homeDir, execFileImpl, execFileSyncImpl }, { action: 'read' })
         windowsEnvApplied = entries.every(([name, entry]) => sameValue(current[name], literal(entry.applied)))
@@ -653,7 +539,7 @@ export async function runDoctor({
     platform, windowsEnvApplied, windowsEnvStale,
     nodeVersion: process.versions.node, nodeSupported: Number(process.versions.node.split('.')[0]) >= 22,
     magpieReachable: models !== null, modelCount: models?.length ?? 0, bridgeReachable,
-    zloginHook: windows ? false : snapshot(paths.profilePath).text?.includes(HOOK) ?? false,
+    profileHook: windows ? false : snapshot(paths.profilePath).text?.includes(HOOK) ?? false,
     enabled: windows ? windowsEnvApplied : present(paths.enabledFile), settingsPresent: present(paths.settingsPath), magpieNativeTakeover,
   }
 }

@@ -55,13 +55,9 @@ export function parseMagpiePluginOptions(raw) {
   return allowed;
 }
 
-export async function loadMagpiePluginOptions({ pluginName, execFileImpl = execFile } = {}) {
-  // Older installs use the original package name. Local installs can use the package root.
-  const names = pluginName === undefined
-    ? ['magpie-agy-byom', 'magpie-agy-bridge', dirname(import.meta.dirname)]
-    : [pluginName];
-  for (const name of names) {
-    if (typeof name !== 'string' || !name || name.startsWith('-')) continue;
+export async function loadMagpiePluginOptions({ execFileImpl = execFile } = {}) {
+  // Magpie can identify local installs by the package root.
+  for (const name of ['magpie-agy-byom', dirname(import.meta.dirname)]) {
     try {
       const output = await promisify(execFileImpl)('magpie', ['plugin', 'options', name], {
         encoding: 'utf8', timeout: 2000, maxBuffer: 1024 * 1024, shell: false,
@@ -78,11 +74,11 @@ export async function loadMagpiePluginOptions({ pluginName, execFileImpl = execF
 export function loadConfig(overrides = {}, env = process.env, pluginOptions = {}) {
   const defaults = DEFAULT_CONFIG;
   const options = parseMagpiePluginOptions(pluginOptions);
-  const host = overrides.host ?? env.MAGPIE_BRIDGE_HOST ?? defaults.host;
+  const host = overrides.host ?? env.MAGPIE_AGY_BYOM_HOST ?? defaults.host;
   if (!isLoopback(host)) throw new Error('Bridge host must be a loopback address');
   const modelPrefix = overrides.modelPrefix ?? defaults.modelPrefix;
   if (typeof modelPrefix !== 'string' || !modelPrefix.trim()) throw new Error('Invalid modelPrefix');
-  const port = integer('port', overrides.port ?? env.MAGPIE_BRIDGE_PORT ?? defaults.port, 0, 65535);
+  const port = integer('port', overrides.port ?? env.MAGPIE_AGY_BYOM_PORT ?? defaults.port, 0, 65535);
   const magpieUrl = baseUrl('magpieUrl', overrides.magpieUrl ?? env.MAGPIE_URL ??
     options.magpieUrl ?? pluginOptions?.magpieUrl ?? defaults.magpieUrl);
   const officialUrl = baseUrl('officialUrl', overrides.officialUrl ?? env.OFFICIAL_CLOUD_CODE_URL ?? defaults.officialUrl);

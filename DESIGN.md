@@ -44,11 +44,11 @@ Magpie 会[合并短时间内的模型列表变更并刷新已连接的智能体
 
 | 字段 | 生成规则 |
 | --- | --- |
-| 合并键 | 使用 `magpie-plugin/<id>`，保留原始 ID 中的分组路径和点号 |
+| 合并键 | 使用 `magpie-agy-byom/<id>`，保留原始 ID 中的分组路径和点号 |
 | `label` | 优先使用用户在 Magpie 中设置的名称，末尾加上 ` (Magpie)` |
 | `modelName` | 使用 `gemini-api://http://127.0.0.1:3426/models/<id>`，仅对 ID 的各路径段做 URL 编码。智能体调用不能读取宿主选项，因此桥接端口固定 |
 
-Magpie 会[按键展开合并映射](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/plugged.go#L353-L380)，同时[拒绝完全为空的结果](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/plugged.go#L593-L600)。因此 `connect()` 始终返回顶层标记 `magpieAgyBridgeConnected: true`。即使共享列表变空，Magpie 仍可清除最后一项并保留连接，后续再添加模型也能继续同步。断开连接时，Magpie 会[恢复原有键值](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/plugged.go#L318-L345)，包括该标记。无关设置不受影响，手动修改的托管键可能被覆盖。
+Magpie 会[按键展开合并映射](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/plugged.go#L353-L380)，同时[拒绝完全为空的结果](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/plugged.go#L593-L600)。因此 `connect()` 始终返回顶层标记 `magpieAgyByomConnected: true`。即使共享列表变空，Magpie 仍可清除最后一项并保留连接，后续再添加模型也能继续同步。断开连接时，Magpie 会[恢复原有键值](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/plugged.go#L318-L345)，包括该标记。无关设置不受影响，手动修改的托管键可能被覆盖。
 
 ## 请求路由与安全边界
 
@@ -96,11 +96,13 @@ Magpie 会[按键展开合并映射](https://github.com/yetone/magpie/blob/v0.1.
 
 ## 环境配置与恢复
 
-[环境管理模块](./src/ops.mjs)在所有平台上使用同一个 `autoConfigureShellHook` 开关，默认开启。插件保留原有的私有状态目录 `~/.config/magpie-agy-bridge/`，以便继续使用已有备份。环境配置和智能体连接分别管理，切换该开关不会改写 Antigravity 的模型设置。
+[环境管理模块](./src/ops.mjs)在所有平台上使用同一个 `autoConfigureShellHook` 开关，默认开启。切换开关只影响启动环境。Antigravity 的模型设置由 Magpie 通过[插件智能体](./plugin/agent.js)统一管理。
+
+私有状态目录为 `~/.config/magpie-agy-byom/`。新版无法根据旧版的状态记录清理登录代码块或恢复 Windows 用户变量。[从旧版升级](./README.md#从旧版升级)前，请用旧版撤销环境配置并断开智能体连接。若曾用旧版命令行手动写入环境或模型设置，还需用旧版命令行执行 `rollback`。
 
 ### Linux 与 macOS
 
-插件在登录配置文件末尾加入带标记的代码块，加载 POSIX 脚本 `env.sh`。首次配置时会将已有文件备份到带时间戳的目录，目录权限为 `0700`，快照权限为 `0600`。重复加载复用已有备份。更换登录 Shell 时，插件会迁移代码块。写入前会拒绝符号链接和特殊文件，并在重命名临时文件前检查并发修改。
+插件在登录配置文件末尾加入一段代码，加载私有状态目录下的 POSIX 脚本 `env.sh`。代码块以 `# >>> magpie-agy-byom >>>` 开始，以 `# <<< magpie-agy-byom <<<` 结束。首次配置时会将已有登录文件备份到 `backups/` 下带时间戳的目录，目录权限为 `0700`，快照权限为 `0600`。重复加载复用已有备份。更换登录 Shell 时，插件会迁移代码块。写入前会拒绝符号链接和特殊文件，并在替换文件前检查并发修改。
 
 | 登录 Shell | 选用的配置文件 |
 | --- | --- |
@@ -123,7 +125,7 @@ Magpie 会[按键展开合并映射](https://github.com/yetone/magpie/blob/v0.1.
 
 端口绑定成功后，宿主通过 Windows PowerShell 在 `HKCU\Environment` 中为当前用户设置 `CLOUD_CODE_URL` 和 `GOOGLE_GEMINI_BASE_URL`，仅在 `AICODE_ENDPOINT_URL` 精确等于上述旧地址时清除它。Windows 程序会继承启动进程的环境，同一用户随后打开的其他程序也可能受影响。插件发送设置变更通知以便资源管理器刷新环境。更改后请从开始菜单或资源管理器重启 Antigravity，已有终端可能继续传递旧值。
 
-首次写入前，插件在恢复记录中保存每个变量原先是否存在、未经展开的原值、注册表类型、预期写入值及宿主实例 ID。重复配置保留首次记录。回滚前再次核对变量是否仍由插件管理，只对匹配项恢复原值和类型，原先不存在的变量则删除。外部修改会保留。将开关设为 `false` 并保存后，插件会在重载时执行回滚。
+插件通过子进程环境变量 `MAGPIE_AGY_BYOM_ENV_REQUEST` 向固定的 PowerShell 脚本传递 JSON 请求，用户无需设置此变量。首次写入前，插件在恢复记录中保存每个变量原先是否存在、未经展开的原值、注册表类型、预期写入值及宿主实例 ID。重复配置保留首次记录。回滚前再次核对变量是否仍由插件管理，只对匹配项恢复原值和类型，原先不存在的变量则删除。外部修改会保留。将开关设为 `false` 并保存后，插件会在重载时执行回滚。
 
 Magpie 的 [readline 关闭处理程序](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.js#L4921-L4924)可能同步退出进程。Windows 宿主优先注册标准输入事件处理程序，并监听进程退出和终止信号，确保正常退出时在释放端口前同步清理一次。未能绑定端口的宿主不参与清理。实例 ID 防止旧宿主回滚新宿主的变量。
 
@@ -131,9 +133,23 @@ Magpie 的 [readline 关闭处理程序](https://github.com/yetone/magpie/blob/v
 
 ### 开发者命令行
 
-[命令行工具](./bin/magpie-agy-bridge.mjs)同时提供 `magpie-agy-byom` 和旧别名 `magpie-agy-bridge`。执行 `start` 时依次用新包名、旧包名、本地包根目录查找 Magpie 选项。手动配置和恢复可先用 `--dry-run` 预览。
+[命令行工具](./bin/magpie-agy-byom.mjs)的唯一入口是 `magpie-agy-byom`。在源码目录中可运行 `node ./bin/magpie-agy-byom.mjs help` 查看用法。所有命令都支持 `--json`。
 
-`apply --sync-settings` 只同步一次，使用单独的 `magpie-bridge/` 键前缀。发现 `magpieAgyBridgeConnected: true` 时，即使共享模型为空，命令行也会跳过设置写入并推迟旧条目的回滚，直至断开智能体连接。回滚通过哈希校验保留用户已修改的条目。自动撤销环境配置时，待清理的命令行记录和私有备份会保留。
+| 命令 | 行为与输出 |
+| --- | --- |
+| `start` | 启动本机桥接服务。先按包名 `magpie-agy-byom` 查找 Magpie 插件选项，未找到可用选项时再按本地包根目录查找 |
+| `status` | 读取运行中服务的地址、缓存模型数和路由数 |
+| `doctor` | 只读检查运行环境、网关、桥接服务和智能体连接标记。`profileHook` 表示当前 POSIX 登录配置文件中是否有完整的托管代码块 |
+| `apply` | 默认先检查桥接服务是否可用，再配置启动环境。`profileUpdated` 表示是否改动 POSIX 登录配置文件 |
+| `rollback` | 撤销环境配置。`profileRestored` 表示是否从 POSIX 登录配置文件移除托管代码块 |
+
+`start` 和 `doctor` 均可用 `--magpie-url` 指定本机网关地址。`doctor` 不读取插件选项，若在插件中改过网关端口，请在诊断时指定相同的地址。
+
+`MAGPIE_AGY_BYOM_HOST` 和 `MAGPIE_AGY_BYOM_PORT` 指定命令行使用的桥接服务地址和端口，命令行参数 `--host` 和 `--port` 优先。更改命令行端口不会改变智能体写入的模型地址，该地址始终使用 `3426`。
+
+`doctor --json` 中的 `magpieNativeTakeover` 来自 `settings.json` 的顶层标记 `magpieAgyByomConnected`。标记为 `true` 时，即使没有共享模型也报告 `true`。文件不存在或标记未启用时报告 `false`。文件损坏或不可读时报告 `null`，继续执行其他检查，不输出文件内容。
+
+`apply` 和 `rollback` 只管理环境及其恢复记录，均不写入或备份 `settings.json`。加上 `--dry-run` 可预览操作，登录配置字段此时表示预计发生的改动。`rollback --restore-backup` 仅在登录文件内容与应用配置时一致且快照校验通过时使用备份恢复原文件。
 
 ## 验证范围
 

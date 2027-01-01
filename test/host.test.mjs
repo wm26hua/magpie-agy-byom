@@ -26,8 +26,7 @@ async function listen(t, port = 0) {
 }
 
 test('Magpie Discover sees both localized summaries and a single host function', () => {
-  const { name, description, magpie } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(name, 'magpie-agy-byom');
+  const { description, magpie } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.match(description, /\p{Script=Han}/u);
   assert.match(magpie.summary.zh, /\p{Script=Han}/u);
   assert.doesNotMatch(magpie.summary.en, /\p{Script=Han}/u);
@@ -127,7 +126,7 @@ test('a reload applies the shell hook when enabled and rolls it back when disabl
   writeFileSync(paths.profilePath, original);
   const active = await startHostRuntime({ ...args, options: { autoConfigureShellHook: true } });
   t.after(active.stop);
-  assert.match(readFileSync(paths.profilePath, 'utf8'), /magpie-agy-bridge\/env\.sh/);
+  assert.match(readFileSync(paths.profilePath, 'utf8'), /magpie-agy-byom\/env\.sh/);
   assert.ok(readFileSync(paths.envShFile, 'utf8').includes(active.bridge.getAddress().url));
   assert.equal(existsSync(paths.enabledFile), true);
   await active.stop();

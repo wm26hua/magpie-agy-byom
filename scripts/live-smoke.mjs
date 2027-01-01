@@ -93,13 +93,9 @@ async function smoke(bridge, options) {
     const routes = Object.keys(picker.models).filter(id => !Object.hasOwn(native.models, id))
       .map(id => bridge.catalog.resolveModel(id)).filter(Boolean);
     check(routes.length, 'No Magpie models merged. Check the local gateway');
-    if (options.model) {
-      route = bridge.catalog.resolveModel(options.model);
-    } else {
-      // Prefer Flash with reasoning enabled when the local gateway offers it.
-      route = routes.find(r => r.effort === 'high' && r.magpieModelId.endsWith('/deepseek-v4.1-flash'))
-        ?? routes.find(r => r.effort === 'high') ?? routes[0];
-    }
+    route = options.model
+      ? bridge.catalog.resolveModel(options.model)
+      : routes.find(r => r.effort === 'high') ?? routes[0];
     check(route && Object.hasOwn(picker.models, route.catalogKey), 'Requested model missing from picker');
     return `2 native rows and ${routes.length} Magpie variants`;
   });

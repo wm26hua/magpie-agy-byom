@@ -16,11 +16,10 @@
   "engines": { "node": ">=22.0.0" },
   "main": "./plugin/host.js",
   "bin": {
-    "magpie-agy-byom": "./bin/magpie-agy-bridge.mjs",
-    "magpie-agy-bridge": "./bin/magpie-agy-bridge.mjs"
+    "magpie-agy-byom": "./bin/magpie-agy-byom.mjs"
   },
   "scripts": {
-    "start": "node ./bin/magpie-agy-bridge.mjs start",
+    "start": "node ./bin/magpie-agy-byom.mjs start",
     "test": "node --test test/*.test.mjs",
     "smoke": "node ./scripts/live-smoke.mjs"
   },

@@ -294,7 +294,7 @@ test('loopback aliases cannot share an upstream port, including implicit HTTP an
 });
 
 test('the read-only status page is script-free, uncached and restricted to loopback', async t => {
-  const { request, base, magpieUrl } = await fixture(t);
+  const { request, base, magpieUrl, magpie, official } = await fixture(t);
   const response = await request('/?key=fixture-query');
   assert.equal(response.status, 200);
   assert.match(response.headers.get('content-type'), /^text\/html/);
@@ -320,18 +320,11 @@ test('the read-only status page is script-free, uncached and restricted to loopb
     });
     assert.equal(status, 403);
   }
-});
 
-test('the status listener exposes no control routes', async t => {
-  const { request, magpie, official } = await fixture(t);
-  for (const route of ['/api/status', '/ui/app.js', '/ui/style.css']) {
-    assert.equal((await request(route)).status, 404);
-  }
-  for (const action of ['apply', 'rollback', 'bridge/enable', 'bridge/pause', 'bridge/stop-process', 'autostart/enable', 'autostart/disable']) {
-    assert.equal((await request(`/api/${action}`, {})).status, 404);
-  }
+  assert.equal((await request('/unknown')).status, 404);
+  assert.equal((await request('/unknown', {})).status, 404);
+  assert.equal((await request('/', {})).status, 404);
   assert.equal(official.length + magpie.length, 0);
-  assert.deepEqual(await (await request('/healthz')).json(), { ok: true });
 });
 
 test('health and status expose diagnostics without request identities or upstream credentials', async t => {

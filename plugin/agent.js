@@ -16,11 +16,11 @@ export function connect({ models } = {}) {
     if (segments.some(segment => !segment || segment === '.' || segment === '..')) continue
     // Keep the merge key and route literal. Only the URL needs escaping.
     const wireId = segments.map(encodeURIComponent).join('/')
-    entries[`magpie-plugin/${id}`] = {
+    entries[`magpie-agy-byom/${id}`] = {
       label: `${entry.label || entry.magpie_label || entry.display_name || entry.name || id} (Magpie)`,
       modelName: `gemini-api://http://127.0.0.1:3426/models/${wireId}`,
     }
   }
   // The marker keeps an empty catalog connected so Magpie can retire the last row.
-  return { magpieAgyBridgeConnected: true, [modelPath]: entries }
+  return { magpieAgyByomConnected: true, [modelPath]: entries }
 }
