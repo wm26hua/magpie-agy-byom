@@ -5,7 +5,7 @@ import { chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/pro
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
-import { baseUrl, DEFAULT_CONFIG, getStatePaths, isGoogleTransport, isLoopback, scopedPowerShellEnv } from './config.mjs'
+import { baseUrl, DEFAULT_CONFIG, getStatePaths, isLoopback, scopedPowerShellEnv } from './config.mjs'
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const execute = promisify(execFile)
@@ -42,11 +42,9 @@ function executable(file, cached = false) {
 export function getTransportBinaryStatus({ env = process.env, ...options } = {}) {
   const spec = resolveTransportBinarySpec(options)
   const override = env.MAGPIE_AGY_BYOM_GO_HELPER
-  const mode = env.MAGPIE_AGY_BYOM_GOOGLE_TRANSPORT ?? DEFAULT_CONFIG.googleTransport
   return {
-    configuredMode: isGoogleTransport(mode) ? mode : null,
     platformTarget: spec?.target ?? null,
-    binaryReady: !!(executable(override) || executable(spec?.binaryPath, true)),
+    binaryReady: !!spec && !!(executable(override) || executable(spec.binaryPath, true)),
   }
 }
 
@@ -221,7 +219,7 @@ function launch(file, upstream, env, spawnImpl, crashed) {
         },
         cancel: call.abort,
       }, { highWaterMark: 4 })
-      return call.resolve({ status, headers: fields, bodyStream, transport: 'go' })
+      return call.resolve({ status, headers: fields, bodyStream })
     }
     if (type === 'data' && call.controller && call.credits > 0 && typeof chunk === 'string' && chunk.length <= 43692) {
       call.credits--
@@ -258,18 +256,17 @@ function launch(file, upstream, env, spawnImpl, crashed) {
 }
 
 export function createGoogleTransport({
-  upstream = DEFAULT_CONFIG.officialUrl, env = process.env, mode = env.MAGPIE_AGY_BYOM_GOOGLE_TRANSPORT ?? 'auto',
+  upstream = DEFAULT_CONFIG.officialUrl, env = process.env,
   binDir, version, platform, arch, binaryPathOverride = env.MAGPIE_AGY_BYOM_GO_HELPER,
   autoDownload = true, releaseBaseUrl, fetchImpl = fetch, spawnImpl = spawn, logger = console,
 } = {}) {
   upstream = baseUrl('officialUrl', upstream)
-  if (!isGoogleTransport(mode)) throw new TypeError('googleTransport must be auto or fetch.')
   const spec = resolveTransportBinarySpec({ binDir, version, platform, arch })
-  const find = () => executable(binaryPathOverride) ?? executable(spec?.binaryPath, true)
+  const find = () => spec && (executable(binaryPathOverride) ?? executable(spec.binaryPath, true))
   let worker, download, closing, warned = false
   let crashes = []
   const retiring = new Set()
-  let reason = spec ? 'missing' : 'unsupported'
+  let error = spec ? 'missing' : 'unsupported'
   function crashed(exited) {
     worker = null
     if (exited) {
@@ -279,7 +276,7 @@ export function createGoogleTransport({
     const now = Date.now()
     crashes = crashes.filter(time => now - time < 60_000)
     crashes.push(now)
-    reason = crashes.length >= 3 ? 'crash-limit' : 'helper-failed'
+    error = crashes.length >= 3 ? 'crash-limit' : 'helper-failed'
     if (!warned) {
       warned = true
       const message = 'Google transport stopped. Interrupted requests will not be retried.'
@@ -288,24 +285,24 @@ export function createGoogleTransport({
     }
   }
   function start(file) {
-    if (closing || !file || reason === 'crash-limit') return false
-    reason = 'starting'
+    if (closing || !file || error === 'crash-limit') return false
+    error = null
     try {
       worker = launch(file, upstream, env, spawnImpl, crashed)
       return worker.ready
     } catch { crashed(); return false }
   }
   async function initialize() {
-    if (mode === 'fetch') return false
     const file = find()
     if (file) return start(file)
     if (!spec || !autoDownload || env.MAGPIE_AGY_BYOM_NO_DOWNLOAD === '1') return false
-    reason = 'downloading'
+    error = null
     download = bootstrap(spec, releaseBaseUrl ?? spec.releaseBaseUrl, fetchImpl, env)
-    const installed = await download.done
+    const installedFile = await download.done ? find() : null
     download = null
-    reason = 'download-failed'
-    return installed && start(find())
+    if (installedFile) return start(installedFile)
+    error = 'download-failed'
+    return false
   }
   const ready = initialize()
 
@@ -314,7 +311,7 @@ export function createGoogleTransport({
     if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || /[\\#\x00-\x1f]/.test(path)) {
       throw new TypeError('Expected a relative Google request path.')
     }
-    if (mode === 'auto' && !download && !worker && !closing) start(find())
+    if (!download && !worker && !closing) start(find())
     const current = worker
     if (current && !current.started) {
       // An early abort must not wait out the helper handshake.
@@ -325,23 +322,14 @@ export function createGoogleTransport({
     }
     signal?.throwIfAborted()
     if (closing) throw failure('CLOSED')
-    // Once handed to the helper, a POST is never replayed, even on a pipe error.
-    if (current?.started) return current.request({ method, path, headers, bodyBuffer, timeoutMs, signal })
-    // Fetch decodes its own negotiated encodings. The caller may support
-    // additional formats that this runtime cannot decode (e.g. zstd).
-    const fetchHeaders = new Headers(headers)
-    fetchHeaders.delete('accept-encoding')
-    const response = await fetchImpl(upstream + path, {
-      method, headers: fetchHeaders, body: bodyBuffer, redirect: 'manual', signal, duplex: 'half',
-    })
-    return { status: response.status, headers: response.headers, bodyStream: response.body, transport: 'fetch' }
+    if (!current?.started) throw failure('HELPER_UNAVAILABLE')
+    // A request handed to the helper must never be replayed after a pipe error.
+    return current.request({ method, path, headers, bodyBuffer, timeoutMs, signal })
   }
   function getStatus() {
-    const go = worker?.started && !closing
     return {
-      configuredMode: mode, activeTransport: mode === 'fetch' ? 'fetch' : go ? 'go' : 'fetch-fallback',
-      binaryReady: mode === 'auto' && !!find(), downloading: !!download, platformTarget: spec?.target ?? null,
-      fallbackReason: mode === 'auto' && !go ? reason : null,
+      ready: !!worker?.started && !closing, downloading: !!download && !closing,
+      platformTarget: spec?.target ?? null, error: closing ? 'closed' : error,
     }
   }
   function close() {

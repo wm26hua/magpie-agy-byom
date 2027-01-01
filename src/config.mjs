@@ -11,7 +11,6 @@ export const DEFAULT_CONFIG = Object.freeze({
   modelPrefix: 'magpie/',
   drainTimeoutMs: 15_000,
   shellMode: 'app',
-  googleTransport: 'auto',
   thoughtSignatureStore: true,
 });
 
@@ -27,7 +26,6 @@ export function getStatePaths(homeDir = homedir()) {
 }
 
 export const isShellMode = mode => ['app', 'all', 'off'].includes(mode);
-export const isGoogleTransport = mode => mode === 'auto' || mode === 'fetch';
 
 const POWERSHELL_ENV = new Set([
   'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATH', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE',
@@ -85,7 +83,6 @@ export function parseMagpiePluginOptions(raw) {
     allowed.magpieUrl = `http://127.0.0.1:${gatewayPort}`;
   }
   if (isShellMode(raw.shellMode)) allowed.shellMode = raw.shellMode;
-  if (isGoogleTransport(raw.googleTransport)) allowed.googleTransport = raw.googleTransport;
   if (typeof raw.thoughtSignatureStore === 'boolean') allowed.thoughtSignatureStore = raw.thoughtSignatureStore;
   return allowed;
 }
@@ -104,9 +101,6 @@ export function loadConfig(overrides = {}, env = process.env, pluginOptions = {}
   const shellMode = resolveShellMode(overrides.shellMode === undefined ? options.shellMode : overrides.shellMode);
   const thoughtSignatureStore = overrides.thoughtSignatureStore ?? options.thoughtSignatureStore ?? defaults.thoughtSignatureStore;
   if (typeof thoughtSignatureStore !== 'boolean') throw new TypeError('thoughtSignatureStore must be a boolean.');
-  const googleTransport = overrides.googleTransport ?? env.MAGPIE_AGY_BYOM_GOOGLE_TRANSPORT ??
-    options.googleTransport ?? defaults.googleTransport;
-  if (!isGoogleTransport(googleTransport)) throw new TypeError('googleTransport must be auto or fetch.');
   const paths = getStatePaths(overrides.homeDir);
   return {
     host: host === '[::1]' ? '::1' : host,
@@ -118,7 +112,6 @@ export function loadConfig(overrides = {}, env = process.env, pluginOptions = {}
       overrides.drainTimeoutMs ?? env.MAGPIE_AGY_BYOM_DRAIN_TIMEOUT_MS ?? defaults.drainTimeoutMs, 500, 60_000),
     shellMode,
     thoughtSignatureStore,
-    googleTransport,
     goHelperPath: overrides.goHelperPath ?? env.MAGPIE_AGY_BYOM_GO_HELPER,
     autoDownload: overrides.autoDownload !== false && env.MAGPIE_AGY_BYOM_NO_DOWNLOAD !== '1',
     binDir: overrides.binDir ?? paths.binDir,

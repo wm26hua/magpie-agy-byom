@@ -28,14 +28,13 @@ export function buildMagpieHeaders(incomingHeaders = {}) {
 }
 
 export function buildOfficialHeaders(incomingHeaders = {}) {
-  // Only the fetch transport needs to negotiate its own encoding.
   return Object.fromEntries(filteredHeaders(incomingHeaders));
 }
 
 export function filterUpstreamResponseHeaders(incomingHeaders = {}, { preserveEncoding = false, stripValidators = false } = {}) {
   const headers = filteredHeaders(incomingHeaders);
   headers.delete('accept-encoding');
-  // Only a raw relay still carries the encoded bytes. Fetch decodes them for us.
+  // Only a raw relay still carries the encoded bytes.
   if (!preserveEncoding) headers.delete('content-encoding');
   if (stripValidators) {
     for (const name of ['etag', 'content-md5', 'content-digest']) headers.delete(name);

@@ -6,7 +6,7 @@
 
 ## 整体架构
 
-本机 HTTP 服务仅作为 Magpie 插件运行，由 Magpie 管理启动、重载和退出。智能体同步用户勾选的模型，宿主内的服务将这些模型合并到 Cloud Code 响应中。Antigravity 应用和 `agy` 通过同一个 `CLOUD_CODE_URL` 访问本机服务，保留 Google 登录、原生模型与配额。子智能体和 `/swarm` 仍由 Antigravity 调度。宿主使用原生 ES 模块，无第三方 npm 依赖。Google 方向可选用一个只依赖 Go 标准库的子进程。
+本机 HTTP 服务仅作为 Magpie 插件运行，由 Magpie 管理启动、重载和退出。智能体同步用户勾选的模型，宿主内的服务将这些模型合并到 Cloud Code 响应中。Antigravity 应用和 `agy` 通过同一个 `CLOUD_CODE_URL` 访问本机服务，保留 Google 登录、原生模型与配额。子智能体和 `/swarm` 仍由 Antigravity 调度。宿主使用原生 ES 模块，无第三方 npm 依赖。所有 Google Cloud Code 请求都通过一个只依赖 Go 标准库的子进程转发。
 
 ```mermaid
 flowchart LR
@@ -15,16 +15,16 @@ flowchart LR
     P["插件设置"] -->|"启动和重载"| B
     P -->|"按 shellMode 配置 CLOUD_CODE_URL"| A["Antigravity 应用或 agy"]
     A -->|"Cloud Code 请求"| B
-    B -->|"账号、原生模型及目录"| T["Go 转发器或 JavaScript fetch"]
+    B -->|"账号、原生模型及目录"| T["Go 转发器"]
     T --> G["Google Cloud Code"]
-    B -->|"JavaScript fetch"| M["本机 Magpie 网关，默认端口 3425"]
+    B -->|"调用共享模型"| M["本机 Magpie 网关，默认端口 3425"]
 ```
 
 ## Magpie 插件与宿主生命周期
 
-[插件清单](./package.json)声明主模块、智能体、设置面板和四项配置。[主模块](./plugin/host.js)只导出一个默认函数，按 [Magpie 的宿主约定](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.js#L1861-L1875)启动后返回空钩子对象。[宿主运行时](./src/host-runtime.mjs)按进程复用启动 Promise，成功绑定端口后再同步启动环境。配置环境失败时只输出固定警告，服务继续运行。
+[插件清单](./package.json)声明主模块、智能体、设置面板和三项配置。[主模块](./plugin/host.js)只导出一个默认函数，按 [Magpie 的宿主约定](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.js#L1861-L1875)启动后返回空钩子对象。[宿主运行时](./src/host-runtime.mjs)按进程复用启动 Promise，成功绑定端口后再同步启动环境。配置环境失败时只输出固定警告，服务继续运行。
 
-[设置面板](./plugin/ui/settings.html)通过 [Magpie 页面接口](./plugin/ui/settings.js)保存 `gatewayPort`、`shellMode`、`googleTransport` 及 `thoughtSignatureStore`，也可复制状态页地址。面板以中文为默认语言，支持英文，遵守[宿主沙箱限制](https://github.com/yetone/magpie/blob/v0.1.6571/internal/gui/pluginpage.go#L247-L273)。[选项解析器](./src/config.mjs)只接受 `app`、`all` 和 `off` 三种 `shellMode` 值，默认为 `app`。插件选项无法改变监听地址、状态目录或接收 Google 凭据的服务器。
+[设置面板](./plugin/ui/settings.html)通过 [Magpie 页面接口](./plugin/ui/settings.js)保存 `gatewayPort`、`shellMode` 和 `thoughtSignatureStore`，也可复制状态页地址。面板以中文为默认语言，支持英文，遵守[宿主沙箱限制](https://github.com/yetone/magpie/blob/v0.1.6571/internal/gui/pluginpage.go#L247-L273)。[选项解析器](./src/config.mjs)只接受 `app`、`all` 和 `off` 三种 `shellMode` 值，默认为 `app`。插件选项无法改变监听地址、状态目录或接收 Google 凭据的服务器。
 
 - **重载**　[Magpie 可能等待旧宿主完成调用](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.go#L1012-L1080)。新宿主遇到 `EADDRINUSE` 后立即交还控制权，后台重试从 25 毫秒起逐次翻倍，上限 1 秒，覆盖约 10 分钟的交接期。新宿主在端口绑定成功后才读取槽位和签名。旧宿主释放端口前停止写入两类缓存，避免迟到的响应覆盖新记录。
 - **退出**　标准输入结束、关闭或收到 `SIGINT`、`SIGTERM` 时取消重试。绑定成功的 Windows 宿主先同步恢复自己管理的环境，再释放端口。`stop()` 停止接收新连接，等待已有请求结束，超过 `drainTimeoutMs` 后强制关闭剩余连接。默认 15 秒，可通过 `MAGPIE_AGY_BYOM_DRAIN_TIMEOUT_MS` 设置为 500 至 60,000 毫秒。请求处理结束或达到时限后，再关闭 Go 子进程并等待它退出。外部强制结束进程会中断等待。
@@ -59,11 +59,11 @@ flowchart LR
 
 ## 请求路由与安全边界
 
-服务要求唯一的 `Host` 与实际监听地址、`127.0.0.1` 或 `localhost` 及端口精确匹配。提供 `Origin` 时必须唯一，且等于 `http://<Host>`。POST 同时检查 `Sec-Fetch-Site` 和 `Sec-Fetch-Mode`，拒绝跨站浏览器请求，兼容 Node 的 `fetch` 单独发送的 `Sec-Fetch-Mode: cors`。本机服务不提供控制接口，也不验证本机程序的身份。
+服务要求唯一的 `Host` 与实际监听地址、`127.0.0.1` 或 `localhost` 及端口精确匹配。提供 `Origin` 时必须唯一，且等于 `http://<Host>`。POST 同时检查 `Sec-Fetch-Site` 和 `Sec-Fetch-Mode`，拒绝跨站浏览器请求，允许本机客户端单独发送 `Sec-Fetch-Mode: cors`。本机服务不提供控制接口，也不验证本机程序的身份。
 
 | 入口 | 行为 |
 | --- | --- |
-| `GET /` | 无脚本、禁用缓存的中文只读页，显示本机地址、智能体连接状态、环境模式、Google 请求转发方式与计数 |
+| `GET /` | 无脚本、禁用缓存的中文只读页，显示本机地址、智能体连接状态、环境模式、Go 转发器状态与计数 |
 | `GET /healthz` | HTTP 200 和 `{"ok":true,"service":"magpie-agy-byom"}`，检查服务身份，不探测上游 |
 | `GET /status` | 返回 `ok`、`host`、`port`、`listening`、`shellMode`、`agentState`、`googleTransport`、`slotsCount`、`signaturesCount`、`catalog` |
 | `POST /v1internal:fetchAvailableModels` | 先请求 Google 原生目录，成功后追加授权模型。Google 错误直接返回，智能体未共享模型时保留原生目录 |
@@ -77,15 +77,15 @@ Google 方向默认使用 `https://daily-cloudcode-pa.googleapis.com`，保留 G
 
 ## Google 上游转发
 
-[转发模块](./src/google-transport.mjs)在服务绑定成功后初始化，启动过程不等待下载。`MAGPIE_AGY_BYOM_GOOGLE_TRANSPORT` 环境变量可覆盖插件的 `googleTransport` 设置。`auto` 优先使用本机 Go 程序，缺失、下载中或不可用时使用 JavaScript `fetch()`。`fetch` 模式禁用下载和子进程。Magpie 路由始终使用 JavaScript。`/status` 中的 `googleTransport` 提供 `configuredMode`、`activeTransport`（`go`、`fetch` 或 `fetch-fallback`）、`platformTarget`、`binaryReady`、`downloading`、`fallbackReason`，不显示本机文件路径。
+[转发模块](./src/google-transport.mjs)在服务绑定成功后初始化，启动过程不等待下载。Go 转发器下载中、缺失或启动失败时，本机服务对需要访问 Google 的请求返回 HTTP 502。状态页、健康检查和本机 Magpie 网关路由仍可使用。`/status` 中的 `googleTransport` 提供就绪标记 `ready`、下载标记 `downloading`、平台 `platformTarget` 和错误代码 `error`，不显示本机文件路径。
 
-**转发与取消**　[Go 程序](./native-src/main.go)的实现源码小于 10 KB，仅用标准库，不监听端口。子进程通过标准输入输出交换逐行 JSON，按请求 ID 并发传输。请求体最多 64 MiB，响应按不超过 32 KiB 的块传输，每个请求初始允许四块，消费后再补充额度。断开连接会取消对应请求。进程异常退出后不会重放已发送的请求。60 秒内连续三次异常后，本实例保持 `fetch()` 回退。
+**转发与取消**　[Go 程序](./native-src/main.go)仅用标准库，不监听端口。子进程通过标准输入输出交换逐行 JSON，按请求 ID 并发传输。请求体最多 64 MiB，响应按不超过 32 KiB 的块传输，每个请求初始允许四块，消费后再补充额度。断开连接会取消对应请求。进程异常退出后不会重放已发送的请求。后续请求可重新启动转发器。若 60 秒内累计三次启动失败或异常退出，该宿主实例会停止重试并报告 `crash-limit`。
 
-**HTTP 语义**　Go 使用系统信任根，最低 TLS 1.2，ALPN 仅声明 `http/1.1`，支持 `HTTPS_PROXY` 和 `NO_PROXY`。不自动添加压缩协商头或跟随重定向。原生响应保留压缩字节和 `Content-Encoding`。只在合并模型列表时解码 gzip 或 deflate 并移除旧的编码与长度。Google 错误、无法解码或没有新增模型的列表沿用原响应。`fetch()` 通常已解压响应，服务不会再次解压。合并模型列表、封装生成结果或转换 SSE 事件时，服务会移除与原内容绑定的 `ETag`、`Content-MD5` 和 `Content-Digest`。原样转发的 Google 响应保留这些头。
+**HTTP 语义**　Go 使用系统信任根，最低 TLS 1.2，ALPN 仅声明 `http/1.1`，支持 `HTTPS_PROXY` 和 `NO_PROXY`。不自动添加压缩协商头或跟随重定向。原生响应保留压缩字节和 `Content-Encoding`。只在合并模型列表时解码 gzip 或 deflate 并移除旧的编码与长度。Google 错误、无法解码或没有新增模型的列表沿用原响应。合并模型列表、封装生成结果或转换 SSE 事件时，服务会移除与原内容绑定的 `ETag`、`Content-MD5` 和 `Content-Digest`。原样转发的 Google 响应保留这些头。
 
 **下载与构建**　优先查找 `MAGPIE_AGY_BYOM_GO_HELPER` 指定的可信本机程序，再查找 `~/.config/magpie-agy-byom/bin/` 中对应版本的文件。缺少程序时，默认从本项目 GitHub Release 读取 `checksums.txt` 和当前平台的单个压缩包，核对 SHA-256 和唯一文件名后原子安装。校验值来自同一 Release，用于检查完整性，信任仍取决于发布来源。`MAGPIE_AGY_BYOM_NO_DOWNLOAD=1` 可禁用下载并继续使用已有程序。仓库不提交编译产物，用 Node.js 22+、Go 1.27+ 运行 `npm run build:transport` 可[自行构建](./scripts/build-transport.mjs)。
 
-插件属于第三方集成，转发 Google 凭据及访问内部接口可能受服务条款和组织政策限制。切换传输方式无法保证账号安全或持续兼容。
+插件属于第三方集成，转发 Google 凭据及访问内部接口可能受服务条款和组织政策限制。插件不保证账号安全或持续兼容。
 
 ## 模型列表合并与槽位分配
 
@@ -131,7 +131,7 @@ Google 方向默认使用 `https://daily-cloudcode-pa.googleapis.com`，保留 G
 | `all` | 取消上述限制，同时管理 zsh 的 `~/.zshrc` 或 bash 的 `~/.bashrc`，让新终端中的 `agy` 继承变量 |
 | `off` | 先移除 `enabled` 标记，再移除托管代码块并保留备份 |
 
-zsh 登录时读取 `~/.zlogin`。bash 按 `~/.bash_profile`、`~/.bash_login`、`~/.profile` 的顺序选择已有文件，前两者均不存在时使用 `~/.profile`。未设置 `SHELL` 时优先使用已有的 `~/.zlogin`，其他情况使用 `~/.profile`。两种启用模式都要求私有目录存在 `enabled` 标记，且 `curl` 在 0.5 秒内从 `/healthz` 收到 HTTP 200 和本服务名称。条件不满足时保留原有环境，正常退出宿主也保留代码块。
+zsh 登录时读取 `~/.zlogin`。bash 按 `~/.bash_profile`、`~/.bash_login`、`~/.profile` 的顺序选择已有文件，前两者均不存在时使用 `~/.profile`。未设置 `SHELL` 时优先使用已有的 `~/.zlogin`，其他情况使用 `~/.profile`。两种启用模式都要求私有目录存在 `enabled` 标记，且 `curl` 在 0.5 秒内从 `/healthz` 收到 HTTP 200、`"ok":true` 和本服务名称。条件不满足时保留原有环境，正常退出宿主也保留代码块。
 
 首次修改前备份原文件，检查符号链接、特殊文件和并发修改。切换 Shell 或从 `all` 切回 `app` 会移除多余代码块。撤销时保留用户后续修改。更改配置后，请重启 Antigravity 并新开终端。
 
@@ -147,7 +147,7 @@ zsh 登录时读取 `~/.zlogin`。bash 按 `~/.bash_profile`、`~/.bash_login`�
 
 | 命令 | 行为 |
 | --- | --- |
-| `status` | 从运行中的服务读取连接状态、环境模式、实际转发方式、缓存模型数、路由数、槽位及签名计数 |
+| `status` | 从运行中的服务读取连接状态、环境模式、Go 转发器状态、缓存模型数、路由数、槽位及签名计数 |
 | `doctor` | 只读检查 Node、网关、本机服务、本地 Go 程序、登录脚本或 Windows 恢复记录，读取磁盘上的 `shellMode`、`agentState`、`slotsCount`、`signaturesCount` |
 | `apply --shell-mode app` | 检查本机服务后配置启动环境。可选 `all` 或 `off`，关闭时无需服务在线 |
 | `rollback` | 撤销托管环境。`--restore-backup` 只在文件未被改动且备份通过校验时恢复原始快照 |
@@ -161,12 +161,6 @@ zsh 登录时读取 `~/.zlogin`。bash 按 `~/.bash_profile`、`~/.bash_login`�
 [持续集成](./.github/workflows/ci.yml)在 Linux、macOS 和 Windows 上用 Node.js 22 运行 `npm test`，在 Linux 上用 Bun 运行宿主、服务端和转发模块测试。Go 1.27.4 任务执行 `go vet ./...`、`go test -race ./...` 和 Windows ARM64 交叉编译。[测试](./test/)使用临时目录、虚构凭据与回环模拟服务，Windows 注册表通过模拟执行器验证。实际模型选择器显示效果仍需登录客户端验证。
 
 [发布流程](./.github/workflows/release.yml)用 Go 1.27.4 交叉编译 Linux、macOS 和 Windows 的 amd64、arm64 六种目标。每个 `.tar.gz` 或 Windows `.zip` 的根目录只含对应的 `google-transport-v<版本>-<系统>-<架构>` 程序，Windows 文件名附加 `.exe`。工作流生成归档的 SHA-256 清单。手动运行只上传工作流产物，推送与包版本一致的 `v*` 标签时才发布 GitHub Release。
-
-[冒烟脚本](./scripts/live-smoke.mjs)通过 `fetch()` 访问模拟的 Google 服务，禁用自动下载，槽位和签名仅保存在内存。脚本先确认原生模型的归属，再向模拟的 Google 服务发送测试提示。
-
-- `npm run smoke -- --skip-live-gen` 用 `connect()` 在临时主目录生成 `agent-state.json`，离线检查服务身份、Google 路由、模型合并、推理级别和输入能力。测试结束后删除临时目录。
-- `npm run smoke -- --skip-live-gen --model <id>` 读取已安装插件的智能体状态，检查指定的共享模型，跳过真实生成。
-- `npm run smoke` 默认从已共享的模型中选择一个，可用 `--model <id>` 指定。`--magpie-url` 可指定智能体未提供的本机网关地址，若智能体已提供地址，两者必须一致。脚本会发送三次真实生成请求，可能消耗配额。
 
 ## 致谢与参考项目
 

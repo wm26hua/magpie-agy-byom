@@ -45,12 +45,8 @@ function fail(res, code, message, status) {
   sendJson(res, code, formatGoogleError(code, message, status));
 }
 
-function responseHeaders({ headers, transport }, { stripValidators = false } = {}) {
-  return filterUpstreamResponseHeaders(headers, { preserveEncoding: transport === 'go' && !stripValidators, stripValidators });
-}
-
-async function relay(upstream, res, signal) {
-  res.writeHead(upstream.status, responseHeaders(upstream));
+async function relay(upstream, res, signal, options) {
+  res.writeHead(upstream.status, filterUpstreamResponseHeaders(upstream.headers, options));
   if (!upstream.body) return res.end();
   await pipeline(Readable.fromWeb(upstream.body), res, { signal });
 }
@@ -101,14 +97,16 @@ export function createBridgeServer(options = {}) {
   const upstreamPorts = [gatewayPort, officialPort];
   if (upstreamPorts.includes(config.port)) throw new Error('The listening port must differ from upstream ports');
   const fetchImpl = options.fetchImpl ?? fetch;
+  if (options.googleTransport != null && typeof options.googleTransport.request !== 'function') {
+    throw new TypeError('Expected a Google transport with a request method.');
+  }
   let catalog, signatures, googleTransport;
 
-  async function sendPicker(response, res, catalog) {
+  async function sendPicker({ status, headers, body }, res, catalog) {
     // Keep the upstream bytes until we know we can actually change the picker.
-    // Only the Go transport delivers raw compressed bytes. Fetch has decoded them.
-    const bytes = await readBuffer(Readable.fromWeb(response.body));
-    const original = () => res.writeHead(response.status, responseHeaders(response)).end(bytes);
-    const encoding = response.transport === 'go' ? response.headers.get('content-encoding')?.toLowerCase() ?? 'identity' : 'identity';
+    const bytes = await readBuffer(Readable.fromWeb(body));
+    const original = () => res.writeHead(status, filterUpstreamResponseHeaders(headers, { preserveEncoding: true })).end(bytes);
+    const encoding = headers.get('content-encoding')?.toLowerCase() ?? 'identity';
     if (draining || !['identity', 'gzip', 'deflate'].includes(encoding)) return original();
     let doc;
     try {
@@ -121,7 +119,7 @@ export function createBridgeServer(options = {}) {
     // A draining host can no longer publish new slots. Preserve unmodified
     // envelopes, including Google errors, byte for byte.
     if (draining || Object.keys(merged?.models ?? {}).length === Object.keys(doc?.models ?? {}).length) return original();
-    return sendJson(res, response.status, merged, responseHeaders(response, { stripValidators: true }));
+    return sendJson(res, status, merged, filterUpstreamResponseHeaders(headers, { stripValidators: true }));
   }
 
   async function handle(req, res, { signal, catalog, signatures, googleTransport }) {
@@ -153,14 +151,14 @@ export function createBridgeServer(options = {}) {
     const bytes = method === 'GET' || method === 'HEAD' ? undefined : await readRequestBody(req, res);
     if (bytes === null) return;
     async function official() {
-      const { status, headers, bodyStream, transport } = await googleTransport.request({
+      const { status, headers, bodyStream } = await googleTransport.request({
         method, path: path + url.search, headers: buildOfficialHeaders(req.headers), bodyBuffer: bytes, signal,
       });
-      const response = { status, headers, body: bodyStream, transport };
+      const response = { status, headers, body: bodyStream };
       if (method === 'POST' && path === '/v1internal:fetchAvailableModels' && status === 200 && bodyStream) {
         return sendPicker(response, res, catalog);
       }
-      return relay(response, res, signal);
+      return relay(response, res, signal, { preserveEncoding: true });
     }
     const action = path.slice('/v1internal:'.length);
     if (method !== 'POST' || !path.startsWith('/v1internal:') || !MODEL_ACTIONS.has(action)) return official();
@@ -209,7 +207,7 @@ export function createBridgeServer(options = {}) {
     }
     if (!response.body) return relay(response, res, signal);
     const rewritePayload = payload => signatures.rewriteOutboundPayload(payload, scope);
-    const headers = responseHeaders(response, { stripValidators: true });
+    const headers = filterUpstreamResponseHeaders(response.headers, { stripValidators: true });
     if (streaming) {
       res.writeHead(response.status, {
         ...headers,
@@ -281,8 +279,8 @@ export function createBridgeServer(options = {}) {
         agentStateFile: config.agentStateFile, slotsFile: config.slotsFile,
       });
       signatures = createSignatureStore({ filePath: config.signaturesFile, enabled: config.thoughtSignatureStore });
-      googleTransport = createGoogleTransport({
-        upstream: config.officialUrl, mode: config.googleTransport, binDir: config.binDir,
+      googleTransport = options.googleTransport ?? createGoogleTransport({
+        upstream: config.officialUrl, binDir: config.binDir,
         binaryPathOverride: config.goHelperPath, autoDownload: config.autoDownload, fetchImpl, env,
         spawnImpl: options.spawnImpl,
       });
@@ -297,7 +295,7 @@ export function createBridgeServer(options = {}) {
     const deadline = setTimeout(() => server.closeAllConnections(), config.drainTimeoutMs);
     draining = once(server, 'close').finally(async () => {
       clearTimeout(deadline);
-      await googleTransport?.close();
+      await googleTransport?.close?.();
     }).finally(() => { draining = null; });
     server.close(); // Stop accepting connections while active responses finish.
     return draining;
@@ -311,7 +309,7 @@ export function createBridgeServer(options = {}) {
 
 // Only loopback authorities, fixed labels and counters enter this document.
 function sendStatusPage(res, bridge, { agentState, shellMode, catalog, slotsCount, signaturesCount, googleTransport }) {
-  const transports = { go: 'Go 转发器', fetch: 'JavaScript fetch', 'fetch-fallback': 'JavaScript fetch（回退）' };
+  const helper = googleTransport.ready ? '已就绪' : googleTransport.downloading ? '下载中' : googleTransport.error ? '不可用' : '启动中';
   const modes = { agent: '已连接', disabled: '已停用', invalid: '配置无效', disconnected: '未连接' };
   const gateway = agentState.gatewayUrl ? new URL(agentState.gatewayUrl).host : '—';
   res.writeHead(200, {
@@ -341,7 +339,7 @@ dd{margin:0;text-align:right;overflow-wrap:anywhere}
   <dt>Magpie 网关</dt><dd><code>${gateway}</code></dd>
   <dt>智能体连接状态</dt><dd>${modes[agentState.mode]}</dd>
   <dt>环境配置模式</dt><dd><code>${shellMode}</code></dd>
-  <dt>Google 请求转发方式</dt><dd>${transports[googleTransport.activeTransport]}${googleTransport.downloading ? ' · 下载中' : ''}</dd>
+  <dt>Google Go 转发器</dt><dd>${helper}</dd>
   <dt>缓存模型数</dt><dd>${catalog.cachedModelCount}</dd>
   <dt>模型路由数</dt><dd>${catalog.routeCount}</dd>
   <dt>已记录槽位数</dt><dd>${slotsCount}</dd>

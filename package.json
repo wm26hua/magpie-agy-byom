@@ -24,8 +24,7 @@
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "build:transport": "node ./scripts/build-transport.mjs",
-    "smoke": "node ./scripts/live-smoke.mjs"
+    "build:transport": "node ./scripts/build-transport.mjs"
   },
   "magpie": {
     "name": "magpie-agy-byom",
@@ -45,7 +44,6 @@
     "options": {
       "gatewayPort": 3425,
       "shellMode": "app",
-      "googleTransport": "auto",
       "thoughtSignatureStore": true
     }
   }

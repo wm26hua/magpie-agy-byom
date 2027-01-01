@@ -17,7 +17,6 @@ export function startHostRuntime({
   // a bind address or a destination for credential-bearing Google requests.
   const config = loadConfig({ homeDir, port }, {
     MAGPIE_AGY_BYOM_DRAIN_TIMEOUT_MS: env.MAGPIE_AGY_BYOM_DRAIN_TIMEOUT_MS,
-    MAGPIE_AGY_BYOM_GOOGLE_TRANSPORT: env.MAGPIE_AGY_BYOM_GOOGLE_TRANSPORT,
     MAGPIE_AGY_BYOM_GO_HELPER: env.MAGPIE_AGY_BYOM_GO_HELPER,
     MAGPIE_AGY_BYOM_NO_DOWNLOAD: env.MAGPIE_AGY_BYOM_NO_DOWNLOAD,
   }, options)

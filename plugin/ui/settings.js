@@ -2,7 +2,6 @@ const byId = id => document.getElementById(id)
 const port = byId('gatewayPort')
 const mode = byId('shellMode')
 const modes = ['app', 'all', 'off']
-const transport = byId('googleTransport')
 const signatures = byId('thoughtSignatureStore')
 const translations = new Map([...document.querySelectorAll('[data-en]')].map(node =>
   [node, { zh: node.textContent, en: node.dataset.en }]))
@@ -33,7 +32,6 @@ function validPort(value) {
 function fill(options) {
   port.value = validPort(options?.gatewayPort) ? options.gatewayPort : port.defaultValue
   mode.value = modes.includes(options?.shellMode) ? options.shellMode : 'app'
-  transport.value = options?.googleTransport === 'fetch' ? 'fetch' : 'auto'
   signatures.checked = options?.thoughtSignatureStore !== false
 }
 
@@ -41,11 +39,6 @@ async function save() {
   if (!modes.includes(mode.value)) {
     notify('请选择有效的环境配置模式。', 'Select a valid environment mode.', true)
     mode.focus()
-    return
-  }
-  if (!['auto', 'fetch'].includes(transport.value)) {
-    notify('请选择有效的 Google 请求转发方式。', 'Select a valid Google transport.', true)
-    transport.focus()
     return
   }
   const gatewayPort = port.valueAsNumber
@@ -58,7 +51,7 @@ async function save() {
     port.focus()
     return
   }
-  const values = { gatewayPort, shellMode: mode.value, googleTransport: transport.value, thoughtSignatureStore: signatures.checked }
+  const values = { gatewayPort, shellMode: mode.value, thoughtSignatureStore: signatures.checked }
   byId('fields').disabled = true
   try {
     await magpie.options.set({ ...await magpie.options.get(), ...values })

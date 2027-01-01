@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util'
-import { loadConfig, DEFAULT_CONFIG, isGoogleTransport, isShellMode } from '../src/config.mjs'
+import { loadConfig, DEFAULT_CONFIG, isShellMode } from '../src/config.mjs'
 import { applyBridge, bridgeOrigin, rollbackBridge, runDoctor } from '../src/ops.mjs'
 
 const help = `magpie-agy-byom 命令行工具
@@ -8,8 +8,8 @@ const help = `magpie-agy-byom 命令行工具
   本机服务由 Magpie 启动。请在 Magpie 中启用插件并连接智能体，选择要共享的模型。
   magpie-agy-byom <命令> [选项]
 
-  status      查看服务地址、环境模式、智能体连接和模型、槽位、签名统计
-  doctor      只读检查 Node.js、Magpie 网关、本机服务和环境配置
+  status      查看服务地址、Go 转发器状态、智能体连接和模型、槽位、签名统计
+  doctor      只读检查 Node.js、Magpie 网关、本机服务、Go 转发器文件和环境配置
   apply       配置 shell 或 Windows 用户环境中的 CLOUD_CODE_URL
   rollback    撤销本工具管理的环境配置
   help        显示帮助
@@ -73,13 +73,11 @@ async function status(config) {
       ok, origin, catalog: { cachedModelCount: catalog.cachedModelCount, routeCount: catalog.routeCount },
       shellMode: isShellMode(shellMode) ? shellMode : null,
       googleTransport: transport && {
-        configuredMode: isGoogleTransport(transport.configuredMode) ? transport.configuredMode : null,
-        activeTransport: ['go', 'fetch', 'fetch-fallback'].includes(transport.activeTransport) ? transport.activeTransport : null,
-        binaryReady: flag(transport.binaryReady), downloading: flag(transport.downloading),
+        ready: flag(transport.ready), downloading: flag(transport.downloading),
         platformTarget: typeof transport.platformTarget === 'string' && /^(linux|darwin|windows)-(amd64|arm64)$/.test(transport.platformTarget)
           ? transport.platformTarget : null,
-        fallbackReason: ['unsupported', 'missing', 'downloading', 'download-failed', 'starting', 'helper-failed', 'crash-limit']
-          .includes(transport.fallbackReason) ? transport.fallbackReason : null,
+        error: ['missing', 'unsupported', 'download-failed', 'helper-failed', 'crash-limit', 'closed']
+          .includes(transport.error) ? transport.error : null,
       },
       agentState: {
         exists: flag(agentState?.exists), connected: flag(agentState?.connected),
