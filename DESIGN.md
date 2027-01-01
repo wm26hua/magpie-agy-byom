@@ -103,7 +103,7 @@ Magpie 会[按键展开合并映射](https://github.com/yetone/magpie/blob/v0.1.
 
 [环境管理模块](./src/ops.mjs)在所有平台上使用同一个 `autoConfigureShellHook` 开关，默认开启。切换开关只影响启动环境。Antigravity 的模型设置由 Magpie 通过[插件智能体](./plugin/agent.js)统一管理。
 
-插件在 `~/.config/magpie-agy-byom/` 下保存自己的配置和恢复记录。[minhdevtry/agy-byom](https://github.com/minhdevtry/agy-byom) 使用独立的脚本和备份。两者都能设置 Antigravity 的启动地址，切换时请避免同时启用两套环境配置。
+插件在 `~/.config/magpie-agy-byom/` 下保存自己的配置和恢复记录，不会删改 [minhdevtry/agy-byom](https://github.com/minhdevtry/agy-byom) 原有的脚本和备份。由于两者都会设置 `CLOUD_CODE_URL`、`GOOGLE_GEMINI_BASE_URL` 与 `GEMINI_API_KEY`，**不能同时启用**；切换前请先停止并停用原来的 `agy-byom`。
 
 独立的 AICode 请求不经本机服务。为避免请求继续发往 `agy-byom`，插件仅在 `AICODE_ENDPOINT_URL` 完全等于 `http://127.0.0.1:24180` 时清除它。其他自定义地址保持不变。
 
@@ -118,7 +118,7 @@ Magpie 会[按键展开合并映射](https://github.com/yetone/magpie/blob/v0.1.
 | 未设置 `SHELL` | 优先使用已有的 `~/.zlogin`，否则使用 `~/.profile` |
 | 其他 POSIX Shell | `~/.profile` |
 
-只有同时满足以下条件时，脚本才会将 `CLOUD_CODE_URL` 和 `GOOGLE_GEMINI_BASE_URL` 设为 `http://127.0.0.1:3426`。
+只有同时满足以下条件时，脚本才会将 `CLOUD_CODE_URL` 和 `GOOGLE_GEMINI_BASE_URL` 设为 `http://127.0.0.1:3426`，并在 `GEMINI_API_KEY` 为空时补充本机占位值 `magpie-agy-byom-local`（不覆盖已有密钥，转发给 Magpie 前自动剥离）。
 
 1. `ANTIGRAVITY_RESOLVING_ENVIRONMENT=1`，表示 Antigravity 正在读取启动环境。
 2. 私有状态目录中存在 `enabled` 标记文件。
@@ -130,7 +130,7 @@ Magpie 会[按键展开合并映射](https://github.com/yetone/magpie/blob/v0.1.
 
 ### Windows
 
-端口绑定成功后，宿主通过 Windows PowerShell 在 `HKCU\Environment` 中为当前用户设置 `CLOUD_CODE_URL` 和 `GOOGLE_GEMINI_BASE_URL`，并按上述规则处理 `AICODE_ENDPOINT_URL`。Windows 程序会继承启动进程的环境，同一用户随后打开的其他程序也可能受影响。插件发送设置变更通知以便资源管理器刷新环境。更改后请从开始菜单或资源管理器重启 Antigravity，已有终端可能继续传递先前的值。
+端口绑定成功后，宿主通过 Windows PowerShell 在 `HKCU\Environment` 中为当前用户设置 `CLOUD_CODE_URL` 和 `GOOGLE_GEMINI_BASE_URL`，在 `GEMINI_API_KEY` 为空或未设置时补充本机占位值 `magpie-agy-byom-local`（不覆盖已有非空密钥），并按上述规则处理 `AICODE_ENDPOINT_URL`。Windows 程序会继承启动进程的环境，同一用户随后打开的其他程序也可能受影响。插件发送设置变更通知以便资源管理器刷新环境。更改后请从开始菜单或资源管理器重启 Antigravity，已有终端可能继续传递先前的值。
 
 插件通过子进程环境变量 `MAGPIE_AGY_BYOM_ENV_REQUEST` 向固定的 PowerShell 脚本传递 JSON 请求，用户无需设置此变量。首次写入前，插件在恢复记录中保存每个变量原先是否存在、未经展开的原值、注册表类型、预期写入值及宿主实例 ID。重复配置保留首次记录。回滚前再次核对变量是否仍由插件管理，只对匹配项恢复原值和类型，原先不存在的变量则删除。外部修改会保留。将开关设为 `false` 并保存后，插件会在重载时执行回滚。
 
