@@ -10,6 +10,8 @@ import { fetchMagpieModels } from './catalog.mjs'
 
 // Only clear the exact AICode endpoint used by minhdevtry/agy-byom.
 const AGY_BYOM_AICODE_URL = 'http://127.0.0.1:24180'
+// Placeholder key required by Antigravity's Google AI client; stripped before forwarding to Magpie.
+const LOCAL_GEMINI_API_KEY = 'magpie-agy-byom-local'
 const OPEN = '# >>> magpie-agy-byom >>>'
 const CLOSE = '# <<< magpie-agy-byom <<<'
 const HOOK = `${OPEN}
@@ -69,6 +71,9 @@ if [ "\${ANTIGRAVITY_RESOLVING_ENVIRONMENT:-}" = 1 ] &&
    [ "$(command curl -q -fsS --max-time 0.5 --noproxy '*' -o /dev/null -w '%{http_code}' '${origin}/healthz' 2>/dev/null || printf failed)" = 200 ]; then
   export CLOUD_CODE_URL="${origin}"
   export GOOGLE_GEMINI_BASE_URL="${origin}"
+  if [ -z "\${GEMINI_API_KEY:-}" ]; then
+    export GEMINI_API_KEY="${LOCAL_GEMINI_API_KEY}"
+  fi
   if [ "\${AICODE_ENDPOINT_URL:-}" = '${AGY_BYOM_AICODE_URL}' ]; then
     unset AICODE_ENDPOINT_URL
   fi
@@ -174,7 +179,7 @@ function saveProfile(dir, login, newLogin, separator) {
 }
 
 const WINDOWS_INSTANCE = randomUUID()
-const WINDOWS_KEYS = ['CLOUD_CODE_URL', 'GOOGLE_GEMINI_BASE_URL', 'AICODE_ENDPOINT_URL']
+const WINDOWS_KEYS = ['CLOUD_CODE_URL', 'GOOGLE_GEMINI_BASE_URL', 'GEMINI_API_KEY', 'AICODE_ENDPOINT_URL']
 const absent = { existed: false, value: null, kind: null }
 const literal = value => value === null ? absent : { existed: true, value, kind: 'REG_SZ' }
 const sameValue = (a, b) => a.existed === b.existed && a.kind === b.kind && a.value === b.value
@@ -205,7 +210,7 @@ function Same-Value($a, $b) {
 }
 $result = @{}
 $notify = $false
-foreach ($name in 'CLOUD_CODE_URL','GOOGLE_GEMINI_BASE_URL','AICODE_ENDPOINT_URL') {
+foreach ($name in 'CLOUD_CODE_URL','GOOGLE_GEMINI_BASE_URL','GEMINI_API_KEY','AICODE_ENDPOINT_URL') {
   $current = Read-Value $name
   $change = $request.changes.$name
   if ($change -and (Same-Value $current $change.expected)) {
@@ -284,6 +289,8 @@ function windowsEntries(state) {
     const baseline = registryValue(entry.baseline)
     if (name === 'AICODE_ENDPOINT_URL') {
       if (entry.applied !== null || baseline.value !== AGY_BYOM_AICODE_URL || entry.previousApplied !== undefined) invalid()
+    } else if (name === 'GEMINI_API_KEY') {
+      if (entry.applied !== LOCAL_GEMINI_API_KEY || entry.previousApplied !== undefined) invalid()
     } else if (!validEndpoint(entry.applied) || (entry.previousApplied !== undefined && !validEndpoint(entry.previousApplied))) {
       invalid()
     }
@@ -302,8 +309,11 @@ async function planWindowsEnv(options, state, origin) {
     const prior = previous[name]
     const owned = prior && (sameValue(before, literal(prior.applied)) ||
       (prior.previousApplied && sameValue(before, literal(prior.previousApplied))))
-    const applied = name === 'AICODE_ENDPOINT_URL' ? null : origin
+    const applied = name === 'AICODE_ENDPOINT_URL'
+      ? null
+      : (name === 'GEMINI_API_KEY' ? LOCAL_GEMINI_API_KEY : origin)
     if (!owned && applied === null && before.value !== AGY_BYOM_AICODE_URL) continue
+    if (!owned && name === 'GEMINI_API_KEY' && before.existed && before.value !== '') continue
     const target = literal(applied)
     // Do not adopt an unrelated identical value or reclaim someone else's edit.
     if (!owned && prior && !sameValue(before, prior.baseline)) {

@@ -216,6 +216,7 @@ test('the shell preference manages one block and backup across reloads, leaving 
 const absent = { existed: false, value: null, kind: null };
 const stringValue = (value, kind = 'REG_SZ') => ({ existed: true, value, kind });
 const bridgeValue = stringValue('http://127.0.0.1:3426');
+const localKeyValue = stringValue('magpie-agy-byom-local');
 
 function mockWindows(t, initial = {}) {
   const homeDir = mkdtempSync(join(tmpdir(), 'magpie-windows-'));
@@ -237,7 +238,7 @@ function mockWindows(t, initial = {}) {
     calls.push({ action, sync, script: args.at(-1) });
     if (action === 'apply') assert.ok(journal()?.instanceId, 'record the baseline before writing');
     for (const [name, { expected, target }] of Object.entries(changes ?? {})) {
-      assert.ok(['CLOUD_CODE_URL', 'GOOGLE_GEMINI_BASE_URL', 'AICODE_ENDPOINT_URL'].includes(name));
+      assert.ok(['CLOUD_CODE_URL', 'GOOGLE_GEMINI_BASE_URL', 'GEMINI_API_KEY', 'AICODE_ENDPOINT_URL'].includes(name));
       if (!isDeepStrictEqual(current[name] ?? absent, expected)) continue;
       if (target.existed) current[name] = target;
       else delete current[name];
@@ -262,10 +263,11 @@ test('Windows journals raw expandable values and absent keys once, then restores
   };
   const { options, current, calls, paths, journal } = mockWindows(t, initial);
   await syncShellHookPreference(options);
-  assert.deepEqual(current, { CLOUD_CODE_URL: bridgeValue, GOOGLE_GEMINI_BASE_URL: bridgeValue });
+  assert.deepEqual(current, { CLOUD_CODE_URL: bridgeValue, GOOGLE_GEMINI_BASE_URL: bridgeValue, GEMINI_API_KEY: localKeyValue });
   assert.equal(journal().instanceId, options.instanceId);
   assert.deepEqual(journal().entries.CLOUD_CODE_URL.baseline, initial.CLOUD_CODE_URL);
   assert.deepEqual(journal().entries.GOOGLE_GEMINI_BASE_URL.baseline, absent);
+  assert.deepEqual(journal().entries.GEMINI_API_KEY.baseline, absent);
   assert.deepEqual(journal().entries.AICODE_ENDPOINT_URL.baseline, initial.AICODE_ENDPOINT_URL);
   assert.equal(journal().entries.CLOUD_CODE_URL.applied, bridgeValue.value);
   assert.equal(paths.profilePath, null);
@@ -279,7 +281,7 @@ test('Windows journals raw expandable values and absent keys once, then restores
   assert.deepEqual(journal().entries.GOOGLE_GEMINI_BASE_URL.baseline, absent);
   cleanupWindowsEnvSync(options); // Only the active instance owns the environment.
   const replacement = stringValue('http://127.0.0.1:4567');
-  assert.deepEqual(current, { CLOUD_CODE_URL: replacement, GOOGLE_GEMINI_BASE_URL: replacement });
+  assert.deepEqual(current, { CLOUD_CODE_URL: replacement, GOOGLE_GEMINI_BASE_URL: replacement, GEMINI_API_KEY: localKeyValue });
   await syncShellHookPreference({ ...next, autoConfigureShellHook: false });
   assert.deepEqual(current, initial);
   assert.equal(journal(), undefined);
@@ -290,7 +292,7 @@ test('Windows rollback removes only owned variables and respects changes by anot
   const external = stringValue('https://another.example.test');
   const { options, current, journal } = mockWindows(t, { AICODE_ENDPOINT_URL: external });
   await applyBridge(options);
-  assert.deepEqual(current, { AICODE_ENDPOINT_URL: external, CLOUD_CODE_URL: bridgeValue, GOOGLE_GEMINI_BASE_URL: bridgeValue });
+  assert.deepEqual(current, { AICODE_ENDPOINT_URL: external, CLOUD_CODE_URL: bridgeValue, GOOGLE_GEMINI_BASE_URL: bridgeValue, GEMINI_API_KEY: localKeyValue });
   current.GOOGLE_GEMINI_BASE_URL = external;
   await rollbackBridge(options);
   assert.deepEqual(current, { AICODE_ENDPOINT_URL: external, GOOGLE_GEMINI_BASE_URL: external });
@@ -316,7 +318,7 @@ test('a Windows host uses the bound port and restores the environment synchronou
   const { bridge, stop } = await startHostRuntime({ ...options, port: 0, proc: new EventEmitter(), stdin });
   t.after(stop);
   const endpoint = stringValue(bridge.getAddress().url);
-  assert.deepEqual(current, { CLOUD_CODE_URL: endpoint, GOOGLE_GEMINI_BASE_URL: endpoint });
+  assert.deepEqual(current, { CLOUD_CODE_URL: endpoint, GOOGLE_GEMINI_BASE_URL: endpoint, GEMINI_API_KEY: localKeyValue });
   assert.ok(journal()?.instanceId);
   stdin.emit('end');
   assert.deepEqual(current, initial);
@@ -326,13 +328,15 @@ test('a Windows host uses the bound port and restores the environment synchronou
 });
 
 test('Windows dry runs and pre-existing matching variables confer no ownership', async t => {
-  const initial = { CLOUD_CODE_URL: bridgeValue };
+  const initial = { CLOUD_CODE_URL: bridgeValue, GEMINI_API_KEY: stringValue('user-existing-key') };
   const { options, current, journal, calls } = mockWindows(t, initial);
   await applyBridge({ ...options, dryRun: true });
   assert.deepEqual(calls, []);
   assert.equal(journal(), undefined);
   await syncShellHookPreference(options);
   assert.ok(!Object.hasOwn(journal().entries, 'CLOUD_CODE_URL'));
+  assert.ok(!Object.hasOwn(journal().entries, 'GEMINI_API_KEY'));
+  assert.deepEqual(current.GEMINI_API_KEY, initial.GEMINI_API_KEY);
   const count = calls.length;
   assert.equal((await rollbackBridge({ ...options, dryRun: true })).rolledBack, false);
   assert.equal(calls.length, count);
@@ -370,7 +374,7 @@ test('Windows rollback recovers both endpoints after a port change is interrupte
   await syncShellHookPreference(fixture.options);
   fixture.afterWrite = action => { if (action === 'apply') throw new Error('Interrupted update'); };
   await assert.rejects(syncShellHookPreference({ ...fixture.options, port: 4567 }));
-  const endpoints = Object.values(fixture.current).map(entry => entry.value).sort();
+  const endpoints = [fixture.current.CLOUD_CODE_URL.value, fixture.current.GOOGLE_GEMINI_BASE_URL.value].sort();
   assert.deepEqual(endpoints, [bridgeValue.value, 'http://127.0.0.1:4567']);
   fixture.afterWrite = undefined;
   await rollbackBridge(fixture.options);
@@ -434,18 +438,19 @@ async function sandbox(t) {
 }
 
 // Source only our generated hook, with no interactive shell, startup files or inherited credentials.
-async function resolveEnvironment({ homeDir, paths }, resolving = '1', aiCode = agyByomEndpoint) {
+async function resolveEnvironment({ homeDir, paths }, resolving = '1', aiCode = agyByomEndpoint, apiKey = '') {
   const { stdout } = await execute('sh', ['-c', `
     . "$1"
-    printf '%s\\n' "$CLOUD_CODE_URL" "$GOOGLE_GEMINI_BASE_URL" "\${AICODE_ENDPOINT_URL-unset}"
+    printf '%s\\n' "$CLOUD_CODE_URL" "$GOOGLE_GEMINI_BASE_URL" "\${AICODE_ENDPOINT_URL-unset}" "\${GEMINI_API_KEY-unset}"
   `, 'test-hook', paths.envShFile], {
     cwd: homeDir, timeout: 3000,
     env: {
       HOME: homeDir, PATH: process.env.PATH, ANTIGRAVITY_RESOLVING_ENVIRONMENT: resolving,
       CLOUD_CODE_URL: 'previous-cloud', GOOGLE_GEMINI_BASE_URL: 'previous-gemini', AICODE_ENDPOINT_URL: aiCode,
+      ...(apiKey !== undefined ? { GEMINI_API_KEY: apiKey } : {}),
     },
   });
-  return stdout.trimEnd().split('\n');
+  return stdout.slice(0, -1).split('\n');
 }
 
 test('doctor reports corrupt settings without disclosure and environment changes leave them untouched', async t => {
@@ -507,12 +512,13 @@ test('the login hook clears only the agy-byom AICode URL during a healthy, enabl
   const box = await sandbox(t);
   const { options, health, paths } = box;
   await applyBridge(options);
-  const untouched = ['previous-cloud', 'previous-gemini', agyByomEndpoint];
+  const untouched = ['previous-cloud', 'previous-gemini', agyByomEndpoint, ''];
   const active = [box.bridgeUrl, box.bridgeUrl];
   assert.deepEqual(await resolveEnvironment(box, '0'), untouched);
-  assert.deepEqual(await resolveEnvironment(box), [...active, 'unset']);
+  assert.deepEqual(await resolveEnvironment(box), [...active, 'unset', 'magpie-agy-byom-local']);
+  assert.deepEqual(await resolveEnvironment(box, '1', agyByomEndpoint, 'user-custom-key'), [...active, 'unset', 'user-custom-key']);
   for (const custom of ['https://aicode.googleapis.com', 'http://127.0.0.1:24181', `${agyByomEndpoint}/`]) {
-    assert.deepEqual(await resolveEnvironment(box, '1', custom), [...active, custom]);
+    assert.deepEqual(await resolveEnvironment(box, '1', custom), [...active, custom, 'magpie-agy-byom-local']);
   }
   health.ok = false;
   assert.deepEqual(await resolveEnvironment(box), untouched);
