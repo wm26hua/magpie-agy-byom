@@ -1,20 +1,25 @@
 const byId = id => document.getElementById(id)
 const numbers = [...document.querySelectorAll('input[type="number"]')]
 const hook = byId('autoConfigureShellHook')
-const translations = [...document.querySelectorAll('[data-zh]')].map(node => [node, node.textContent])
-let chinese = false
-let message
+const translations = new Map([...document.querySelectorAll('[data-en]')].map(node =>
+  [node, { zh: node.textContent, en: node.dataset.en }]))
+let language = 'zh'
 
 function translate(theme) {
-  chinese = theme?.lang?.startsWith('zh') ?? false
-  document.documentElement.lang = chinese ? 'zh' : 'en'
-  for (const [node, english] of translations) node.textContent = chinese ? node.dataset.zh : english
-  if (message) notify(...message)
+  language = /^en(?:[-_]|$)/i.test(theme?.lang) ? 'en' : 'zh'
+  document.documentElement.lang = language === 'en' ? 'en' : 'zh-CN'
+  for (const [node, text] of translations) node.textContent = text[language]
 }
 
-function notify(english, zh, error = false) {
-  message = [english, zh, error]
-  byId('notice').textContent = chinese ? zh : english
+function setMessage(id, zh, en) {
+  const node = byId(id)
+  const text = { zh, en }
+  translations.set(node, text)
+  node.textContent = text[language]
+}
+
+function notify(zh, en, error = false) {
+  setMessage('notice', zh, en)
   byId('notice').dataset.error = String(error)
 }
 
@@ -37,9 +42,9 @@ async function save() {
     const value = input.valueAsNumber
     if (!valid(input, value)) {
       if (input.id === 'gatewayPort' && value === 3426) {
-        notify('Port 3426 is reserved for the bridge.', '桥接服务已占用端口 3426。', true)
+        notify('端口 3426 已为桥接服务保留。', 'Port 3426 is reserved for the bridge.', true)
       } else {
-        notify(`Enter a whole number from ${input.min} to ${input.max}.`, `请输入 ${input.min} 至 ${input.max} 的整数。`, true)
+        notify(`请输入 ${input.min} 至 ${input.max} 的整数。`, `Enter a whole number from ${input.min} to ${input.max}.`, true)
       }
       input.focus()
       return
@@ -50,9 +55,9 @@ async function save() {
   try {
     const previous = await magpie.options.get()
     await magpie.options.set({ ...previous, ...values })
-    notify('Saved. After Magpie reloads the plugin, fully quit and reopen Antigravity.', '已保存。Magpie 重新加载插件后，请完全退出并重新打开 Antigravity。')
+    notify('已保存。Magpie 重新加载插件后，请完全退出并重新打开 Antigravity。', 'Saved. After Magpie reloads the plugin, fully quit and reopen Antigravity.')
   } catch {
-    notify('Could not save settings. Please try again.', '无法保存设置，请重试。', true)
+    notify('无法保存设置，请重试。', 'Could not save settings. Please try again.', true)
   } finally {
     // Magpie accepts one options write per second per plugin.
     setTimeout(() => { byId('fields').disabled = false }, 1000)
@@ -63,9 +68,9 @@ async function copyStatus() {
   const url = byId('copyStatus').dataset.copy
   try {
     await magpie.copy(url)
-    byId('clipboard').textContent = (chinese ? '已复制 ' : 'Copied ') + url
+    setMessage('clipboard', `已复制 ${url}`, `Copied ${url}`)
   } catch {
-    byId('clipboard').textContent = (chinese ? '请手动复制 ' : 'Copy manually ') + url
+    setMessage('clipboard', `请手动复制 ${url}`, `Copy manually ${url}`)
   }
 }
 
@@ -80,13 +85,13 @@ async function init() {
     byId('save').addEventListener('click', save)
     byId('defaults').addEventListener('click', () => {
       fill({})
-      notify('Defaults loaded. Save to apply them.', '已载入默认值，保存后生效。')
+      notify('已恢复默认值，保存后生效。', 'Defaults loaded. Save to apply them.')
     })
-    byId('fields').addEventListener('input', () => notify('Unsaved changes', '有未保存的更改'))
+    byId('fields').addEventListener('input', () => notify('有未保存的更改', 'Unsaved changes'))
     byId('fields').disabled = false
-    notify('Changes take effect when Magpie reloads the plugin.', '设置将在 Magpie 重新加载插件时生效。')
+    notify('设置将在 Magpie 重新加载插件时生效。', 'Changes take effect when Magpie reloads the plugin.')
   } catch {
-    notify('Open this panel in Magpie to load settings.', '请在 Magpie 中打开此面板以读取设置。', true)
+    notify('请在 Magpie 中打开此面板以读取设置。', 'Open this panel in Magpie to load settings.', true)
   }
 }
 

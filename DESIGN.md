@@ -1,110 +1,149 @@
-# magpie-agy-byom design
+# magpie-agy-byom 设计说明
 
-[wm26hua/magpie-agy-byom](https://github.com/wm26hua/magpie-agy-byom) ships a single [Magpie plugin package](./package.json), displayed as **Antigravity Bridge**. This design targets Magpie v0.1.6571 and the private Cloud Code request shapes observed in Antigravity 2.43.1. Those interfaces can change. The [installation guide](./README.md) covers daily use and removal.
+[magpie-agy-byom](https://github.com/wm26hua/magpie-agy-byom) 以一个 [Magpie 插件包](./package.json)发布，界面名称为 **Antigravity Bridge**。本文以 Magpie v0.1.6571 和 Antigravity 2.43.1 中观察到的 Cloud Code 请求格式为准。这些内部接口可能随版本变化。安装、使用和卸载步骤见[使用指南](./README.md)。
 
-## Acknowledgments / 致谢与参考项目
+## 整体架构
 
-| Project | Contribution to the design |
-| --- | --- |
-| **[minhdevtry/agy-byom](https://github.com/minhdevtry/agy-byom)** | Core inspiration and protocol reference for `v1internal` catalog merging, `MODEL_PLACEHOLDER_M*` slot allocation, dual-ingress routing through Cloud Code and `gemini-api://`, and cross-platform `CLOUD_CODE_URL` environment injection. |
-| **[yetone/magpie](https://github.com/yetone/magpie)** | Local AI gateway and native Magpie plugin runtime, including `agent`, `panels` and the Bun `main` host. |
-| **[google-gemini/gemini-cli](https://github.com/google-gemini/gemini-cli)** | Schema reference for Cloud Code `v1internal` requests, responses and server-sent events (SSE). |
-| **[NoeFabris/opencode-antigravity-auth](https://github.com/NoeFabris/opencode-antigravity-auth)** | Reference for the `fetchAvailableModels` contract. |
-
-## Architecture
+插件把两件事分开处理。**启用插件**会在 Magpie 的 Bun 宿主内启动本机 HTTP 服务，并按设置配置启动环境。**连接智能体**才会让 Magpie 将共享模型合并到 Antigravity 设置中。原生 Gemini 模型继续使用 Google 服务，子智能体和 `/swarm` 仍由 Antigravity 调度。
 
 ```mermaid
 flowchart LR
-    P["Magpie Settings"] -->|"Saved options"| H["Magpie Bun host"]
-    H -->|"Runs in process"| B["Bridge on 127.0.0.1 port 3426"]
-    H -->|"Linux and macOS"| L["Login hook"]
-    H -->|"Windows"| W["User environment"]
-    L -->|"Health-checked endpoints at launch"| A["Antigravity"]
-    W -->|"Inherited endpoints at launch"| A
-    S["Magpie Agents"] -->|"Merge and restore shared models"| C["Antigravity settings"]
-    C -->|"Direct model URLs"| A
-    A -->|"Cloud Code or Gemini"| B
-    B -->|"Native requests"| G["Google Cloud Code"]
-    B -->|"Selected model requests"| M["Local Magpie gateway, default port 3425"]
+    P["Magpie 插件设置"] -->|"保存选项"| H["Magpie 的 Bun 宿主"]
+    H -->|"进程内启动"| B["桥接服务 127.0.0.1:3426"]
+    H -->|"Linux 和 macOS"| L["登录脚本"]
+    H -->|"Windows"| W["当前用户环境变量"]
+    L -->|"启动时先检查服务状态"| A["Antigravity"]
+    W -->|"启动时继承"| A
+    S["Magpie 智能体管理"] -->|"合并或恢复共享模型"| C["Antigravity 设置"]
+    C -->|"自定义模型地址"| A
+    A -->|"Cloud Code 或 Gemini API"| B
+    B -->|"原生请求"| G["Google Cloud Code"]
+    B -->|"Magpie 模型请求"| M["本机 Magpie 网关，默认端口 3425"]
 ```
 
-## Plugin lifetime
+## Magpie 插件与宿主生命周期
 
-Magpie's [gateway router](https://github.com/yetone/magpie/blob/v0.1.6571/internal/gateway/gateway.go#L1565-L1577) handles Gemini requests. Adding `/v1internal:*` requires an HTTP listener. A single Bun-hosted listener serves both request formats and read-only diagnostics. The [manifest](./package.json) declares a main module, a native agent, one Settings panel and four options. It declares no page, sidebar or service proxy.
+Magpie v0.1.6571 的[网关路由](https://github.com/yetone/magpie/blob/v0.1.6571/internal/gateway/gateway.go#L1565-L1577)已支持 Gemini API。为兼容 Antigravity 的 `/v1internal:*` 请求，插件在 `127.0.0.1:3426` 上监听 HTTP，两个入口和只读诊断共用一个端口。[插件清单](./package.json)声明 `main` 模块、一个原生 `agent`、一个设置面板和四个选项，无独立页面、侧栏或服务代理，也无需额外的后台进程和系统服务。
 
-Magpie [loads the main module](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.js#L1861-L1875) and invokes exported functions with the host input and saved options. [The entry point](./plugin/host.js) exports only the default function and returns an empty hook object. The [runtime](./src/host-runtime.mjs) shares one startup promise per process. It calls [the server](./src/server.mjs) directly. The [option parser](./src/config.mjs) accepts a bounded loopback gateway port, request timeout, catalog lifetime and a boolean hook preference. Host settings cannot change the bridge address or the credential-bearing Cloud Code destination.
+### 启动、重载与退出
 
-Magpie [retires the shared host](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.go#L1012-L1080) on configuration changes. It may first drain active plugin calls. When stdin ends or closes, or the host receives `SIGINT` or `SIGTERM`, the runtime cancels retries, restores any Windows variables it owns and closes the listener. Active bridge streams can be interrupted. No additional background process or system service runs the bridge.
+1. Magpie [加载主模块](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.js#L1861-L1875)时，向每个导出函数传入宿主输入和已保存选项。[入口模块](./plugin/host.js)只导出一个默认函数，启动后返回空的钩子对象。[宿主运行时](./src/host-runtime.mjs)按进程复用同一个启动 Promise，直接启动[桥接服务](./src/server.mjs)。
+2. [选项解析器](./src/config.mjs)只接受本机网关端口、请求超时、模型列表缓存时间和布尔值 `autoConfigureShellHook`。前三项均限制取值范围。设置面板不能更改监听地址或接收 Google 凭据的 Cloud Code 目标。
+3. 设置变更时，Magpie 会[等待正在处理的调用结束并关闭旧宿主](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.go#L1012-L1080)。若新宿主先启动并遇到 `EADDRINUSE`，首次尝试后就把控制权交回 Magpie，通过 `unref()` 定时器重试。间隔从 25 毫秒开始逐次翻倍，最多 1 秒，重试窗口覆盖旧宿主最长 10 分钟的等待期。插件不会终止占用端口的进程。
+4. 只有成功绑定端口的宿主才会应用环境设置。配置环境失败时，宿主仅输出固定警告，桥接服务继续运行。标准输入结束或关闭，或收到 `SIGINT`、`SIGTERM` 时，宿主取消重试，恢复其管理的 Windows 环境变量并关闭监听。此时正在传输的流式响应可能中断。
 
-A replacement host can arrive first. On `EADDRINUSE` it returns control to Magpie after the first attempt, then retries with an unreferenced timer. Delays start at 25 ms and double to a one-second ceiling. The retry window covers Magpie’s ten-minute drain limit. The runtime never kills the other listener. It applies the environment preference only after its own listener binds. An environment setup error produces a fixed warning and leaves the bridge available.
+### 设置面板
 
-The [Settings panel](./plugin/ui/settings.html) uses the [Magpie page bridge](https://github.com/yetone/magpie/blob/v0.1.6571/internal/gui/pagebridge.js#L1-L62) and a [deferred script](./plugin/ui/settings.js). Magpie’s [sandbox](https://github.com/yetone/magpie/blob/v0.1.6571/internal/gui/pluginpage.go#L247-L273) blocks network calls and form submission. The panel reads its own options, validates the fields and writes on Save. `magpie.copy` copies the local status URL. All labels follow Magpie’s English or Chinese locale.
+[设置页](./plugin/ui/settings.html)加载 [Magpie 页面桥接脚本](https://github.com/yetone/magpie/blob/v0.1.6571/internal/gui/pagebridge.js#L1-L62)和[延迟执行的面板脚本](./plugin/ui/settings.js)。Magpie 的[沙箱](https://github.com/yetone/magpie/blob/v0.1.6571/internal/gui/pluginpage.go#L247-L273)禁止网络请求和表单提交。面板只读写本插件的选项，在用户点击保存时校验并写入，通过 `magpie.copy` 复制状态页地址。初始内容和未识别的语言均使用简体中文，Magpie 明确指定英语时切换为英文。
 
-## Native agent sync
+## 智能体连接与模型同步
 
-The [agent](./plugin/agent.js) uses the distinct ID `antigravity-bridge`. Magpie’s [built-in Antigravity agent](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/antigravity.go#L117-L130) targets different files. Enabling this plugin starts the listener. **Agents → Antigravity Bridge → Connect** separately grants Magpie responsibility for the agent’s keys in `~/.gemini/antigravity/settings.json`.
+[插件智能体](./plugin/agent.js)的 ID 为 `antigravity-bridge`，与 [Magpie 内置的 Antigravity 智能体](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/antigravity.go#L117-L130)使用不同的配置文件。在 **Agents → Antigravity Bridge** 中连接后，Magpie 开始管理 `~/.gemini/antigravity/settings.json` 中对应的键。Windows 下的 `~` 由 Magpie 展开为用户主目录 `%USERPROFILE%`。
 
-Magpie [coalesces catalog changes and refreshes connected agents](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/sync.go#L51-L108). `connect()` receives shared models and returns individual entries for `customModelsConfig.customModels`. Each merge key retains the literal `magpie-plugin/<id>` namespace, including nested groups and dots. The label prefers Magpie’s renamed label. Only the path segments of `gemini-api://http://127.0.0.1:3426/models/<id>` are URL-encoded. The port is fixed because agent calls receive models independently of host options.
+Magpie 会[合并短时间内的模型列表变更并刷新已连接的智能体](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/sync.go#L51-L108)。`connect()` 接收共享模型列表，为 `customModelsConfig.customModels` 生成逐项合并的数据。
 
-Magpie [expands the merge map](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/plugged.go#L353-L380) into per-key updates. A completely empty response would be [rejected](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/plugged.go#L593-L600), so the agent always returns `magpieAgyBridgeConnected: true` alongside the map. An empty catalog can then retire the last row and remain connected for later additions. Disconnect [restores the original values](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/plugged.go#L318-L345) including the marker. Unrelated settings stay in place. Manual changes to managed keys can be overwritten.
+| 字段 | 生成规则 |
+| --- | --- |
+| 合并键 | 使用 `magpie-plugin/<id>`，保留原始 ID 中的分组路径和点号 |
+| `label` | 优先使用用户在 Magpie 中设置的名称，末尾加上 ` (Magpie)` |
+| `modelName` | 使用 `gemini-api://http://127.0.0.1:3426/models/<id>`，仅对 ID 的各路径段做 URL 编码。智能体调用不能读取宿主选项，因此桥接端口固定 |
 
-## Environment setup
+Magpie 会[按键展开合并映射](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/plugged.go#L353-L380)，同时[拒绝完全为空的结果](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/plugged.go#L593-L600)。因此 `connect()` 始终返回顶层标记 `magpieAgyBridgeConnected: true`。即使共享列表变空，Magpie 仍可清除最后一项并保留连接，后续再添加模型也能继续同步。断开连接时，Magpie 会[恢复原有键值](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/plugged.go#L318-L345)，包括该标记。无关设置不受影响，手动修改的托管键可能被覆盖。
 
-[Environment automation](./src/ops.mjs) uses `autoConfigureShellHook` on all platforms. Magpie expands the agent’s `~/` path from the user home directory, including `%USERPROFILE%` on Windows. The plugin stores private setup state under `~/.config/magpie-agy-bridge/`.
+## 请求路由与安全边界
 
-### Linux and macOS
+桥接服务要求唯一的 `Host` 与实际监听地址、`127.0.0.1` 或 `localhost` 及对应端口精确匹配。如果提供 `Origin`，它必须唯一且等于 `http://<Host>`。服务不提供控制接口或跨域访问。回环地址只限制访问范围，不验证本机客户端身份。其他本机进程也可能发起请求消耗配额，或占用端口冒充健康的服务。
 
-The plugin owns a marked login block. The first installation saves the existing profile in a timestamped directory with mode `0700` and snapshot mode `0600`. Repeated host loads reuse the backup. A changed shell moves the block between supported profiles. The code refuses to replace symlinks and special files and checks for concurrent edits before renaming staged replacements.
+| 入口 | 处理方式 |
+| --- | --- |
+| `GET /` | 简体中文只读状态页，仅显示本机地址和汇总计数。禁用缓存和脚本，不回显请求参数 |
+| `GET /healthz` | 返回 HTTP 200 与 `{ "ok": true }`，仅证明桥接服务可响应 |
+| `GET /status` | 返回监听地址、端口、运行状态和模型列表统计 |
+| `POST /v1internal:fetchAvailableModels` | 先向 Google 请求原生模型列表。成功后合并 Magpie 模型，Google 返回的错误原样保留 |
+| `POST /v1internal:generateContent`、`streamGenerateContent`、`countTokens` | 原生模型和未匹配的模型保留原请求体并转发到 Google。命中 Magpie 路由时转换为 Gemini API 请求。`countTokens` 响应直接返回 |
+| 其他 `/v1internal:*` 和 `/v1internal/…` | 转发到 Google，包括会话、账号及实验配置请求 |
+| `GET /v1beta/models`、`POST /v1beta/models/<id>:<action>` | 直接走 Magpie 的 Gemini API，兼容 `/v1/models` 和 `/models` 入口。JSON 和 SSE 响应无需包裹 |
 
-| Login shell | Profile |
+**Google 方向**默认使用 `https://daily-cloudcode-pa.googleapis.com`。开发者命令行也允许指定受支持的 Google Cloud Code HTTPS 地址或回环测试服务。该方向会保留 Google 认证信息，因此本机模拟测试只能使用虚构数据。桥接服务拒绝代理到自身，也不允许两个回环上游共用同一端口，即使主机名不同。服务不会跟随上游重定向。
+
+**Magpie 方向**仅从原请求中复制 `content-type`、`accept` 和 `user-agent` 三个请求头，查询参数只保留 `alt=sse`。授权头、Cookie、API 密钥和 Google 专用请求头不会随请求转发。用户提交的提示词、附件和工具调用数据会发送给所选的模型服务商。
+
+## 模型列表合并与槽位分配
+
+[模型发现模块](./src/catalog.mjs)优先查询 Magpie 的 `/v1/models`，失败时尝试 `/v1beta/models`。并发刷新共用一个请求，缓存默认有效期为 15 秒。若 Magpie 列表获取失败，仍返回 Google 的原生列表。
+
+合并时保留 Google 原有模型、配额、默认选择及排序。原生模型的键、别名和分组优先，新增条目追加到推荐组或第一个可用排序的首组。Magpie 条目的 `quotaInfo.remainingFraction` 固定为 `1`，仅供界面兼容，不能用来判断服务商的真实剩余额度。
+
+以模型 `provider/demo` 的 `high` 推理级别为例，各标识在请求链路中的作用如下。
+
+| 用途 | 示例 |
+| --- | --- |
+| 模型选择器中的键 | `magpie/provider/demo-high` |
+| 模型地址 | `gemini-api://provider/demo@high` |
+| 未占用的占位符 | `MODEL_PLACEHOLDER_M334` |
+| 网关生成请求 | `/v1beta/models/provider/demo:high:generateContent` |
+
+- 收到原生模型列表后，分配器才会从 `MODEL_PLACEHOLDER_M*` 的 M334–M399、M738–M1650 两段范围内分配空闲槽位。刷新时尽量复用原分配，跳过已占用的标识。槽位耗尽后，剩余变体不再加入选择器。
+- 默认推理级别优先采用网关声明且受支持的值，其次选择 `high`，最后回退到首个支持的级别。`xhigh`、`max` 和 `ultra` 在选择器里均映射到级别 4，实际路由仍用后缀区分。短名称冲突时，模型地址改用唯一的选择器键。
+
+## 生成请求与流式响应
+
+[协议转换模块](./src/protocol.mjs)取出 Cloud Code 外层对象中的 `request`，保留工具声明、思考签名和显式推理配置。显式预算（包括零）优先于路由默认值。桥接服务只传递工具调用数据，不执行工具。
+
+- **普通生成**将成功的 Gemini JSON 放入一层 `response`，Google 格式的错误保留在顶层。
+- **流式生成**按完整的服务器发送事件（SSE）逐条封装并立即转发。解析器支持跨分片的 UTF-8 字符、多行 `data:`、LF 和 CRLF 换行。错误事件保留顶层 `error`，忽略 `[DONE]`，结束时也不追加该标记。管道处理背压，客户端断开时取消上游读取。
+- **直接调用 Gemini API** 的请求沿用原始 JSON 或 SSE 格式，不做上述 Cloud Code 封装。
+
+## 环境配置与恢复
+
+[环境管理模块](./src/ops.mjs)在所有平台上使用同一个 `autoConfigureShellHook` 开关，默认开启。插件保留原有的私有状态目录 `~/.config/magpie-agy-bridge/`，以便继续使用已有备份。环境配置和智能体连接分别管理，切换该开关不会改写 Antigravity 的模型设置。
+
+### Linux 与 macOS
+
+插件在登录配置文件末尾加入带标记的代码块，加载 POSIX 脚本 `env.sh`。首次配置时会将已有文件备份到带时间戳的目录，目录权限为 `0700`，快照权限为 `0600`。重复加载复用已有备份。更换登录 Shell 时，插件会迁移代码块。写入前会拒绝符号链接和特殊文件，并在重命名临时文件前检查并发修改。
+
+| 登录 Shell | 选用的配置文件 |
 | --- | --- |
 | zsh | `~/.zlogin` |
-| bash | Existing `~/.bash_profile`, otherwise `~/.profile` |
-| Unset `SHELL` | Existing `~/.zlogin`, otherwise `~/.profile` |
-| Other POSIX shells | `~/.profile` |
+| bash | 优先使用已有的 `~/.bash_profile`，否则使用 `~/.profile` |
+| 未设置 `SHELL` | 优先使用已有的 `~/.zlogin`，否则使用 `~/.profile` |
+| 其他 POSIX Shell | `~/.profile` |
 
-The block sources a POSIX script after existing login lines. It acts only if `ANTIGRAVITY_RESOLVING_ENVIRONMENT=1`, the local `enabled` flag exists and `curl` obtains HTTP 200 from `/healthz` within 0.5 seconds. If any check fails, existing environment values remain. On success it sets `CLOUD_CODE_URL` and `GOOGLE_GEMINI_BASE_URL` to `http://127.0.0.1:3426`. It clears `AICODE_ENDPOINT_URL` only for the exact legacy value `http://127.0.0.1:24180`. Separate AICode requests remain outside this bridge.
+只有同时满足以下条件时，脚本才会将 `CLOUD_CODE_URL` 和 `GOOGLE_GEMINI_BASE_URL` 设为 `http://127.0.0.1:3426`。
 
-Saving `autoConfigureShellHook: false` while the plugin is enabled removes the flag and managed block on reload. Manually edited blocks require review. The hook preference never edits Antigravity settings. Host retirement alone leaves the guarded hook installed. An already-running Antigravity process keeps its startup environment until relaunched.
+1. `ANTIGRAVITY_RESOLVING_ENVIRONMENT=1`，表示 Antigravity 正在读取启动环境。
+2. 私有状态目录中存在 `enabled` 标记文件。
+3. `curl` 在 0.5 秒内从 `/healthz` 收到 HTTP 200。
+
+任一条件不满足时，脚本保留现有环境。检查通过后，仅当 `AICODE_ENDPOINT_URL` 精确等于旧地址 `http://127.0.0.1:24180` 时才清除该变量。独立的 AICode 请求不经此桥接服务。
+
+单纯退出宿主会保留登录代码块。要撤销自动配置，请在插件启用期间保存 `autoConfigureShellHook: false`。重新加载时插件先删除启用标记，再移除托管代码块。若标记或代码块被手动修改，需要人工核对。已运行的 Antigravity 必须完全退出并重启才能读取新环境。
 
 ### Windows
 
-Windows programs inherit their launcher’s environment. After binding, the host uses Windows PowerShell to set `CLOUD_CODE_URL` and `GOOGLE_GEMINI_BASE_URL` under `HKCU\Environment` for this user. It clears `AICODE_ENDPOINT_URL` only for the exact legacy endpoint `http://127.0.0.1:24180`. Other applications started by this user can see these changes. The host sends a settings-change notification so Explorer can refresh its environment. Fully quit and reopen Antigravity from Explorer or Start after changes. Existing terminals can still pass stale values to their children.
+端口绑定成功后，宿主通过 Windows PowerShell 在 `HKCU\Environment` 中为当前用户设置 `CLOUD_CODE_URL` 和 `GOOGLE_GEMINI_BASE_URL`，仅在 `AICODE_ENDPOINT_URL` 精确等于上述旧地址时清除它。Windows 程序会继承启动进程的环境，同一用户随后打开的其他程序也可能受影响。插件发送设置变更通知以便资源管理器刷新环境。更改后请从开始菜单或资源管理器重启 Antigravity，已有终端可能继续传递旧值。
 
-Before mutation the plugin journals each variable’s original presence, raw value, registry type, expected applied value and the host instance ID. Repeated setup preserves the first baseline. A normal rollback restores the original type and value or removes a previously absent variable. External changes are preserved. Saving the preference as `false` performs this rollback on reload.
+首次写入前，插件在恢复记录中保存每个变量原先是否存在、未经展开的原值、注册表类型、预期写入值及宿主实例 ID。重复配置保留首次记录。回滚前再次核对变量是否仍由插件管理，只对匹配项恢复原值和类型，原先不存在的变量则删除。外部修改会保留。将开关设为 `false` 并保存后，插件会在重载时执行回滚。
 
-Magpie’s [readline close handler](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.js#L4921-L4924) can exit synchronously. The Windows runtime prepends its own stdin handlers, guards process exit and signals, and runs synchronous cleanup once before releasing the port. A host that failed to bind leaves the active host’s environment alone. The instance ID prevents an old host from restoring a newer host’s variables.
+Magpie 的 [readline 关闭处理程序](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.js#L4921-L4924)可能同步退出进程。Windows 宿主优先注册标准输入事件处理程序，并监听进程退出和终止信号，确保正常退出时在释放端口前同步清理一次。未能绑定端口的宿主不参与清理。实例 ID 防止旧宿主回滚新宿主的变量。
 
-A force kill or power loss can prevent cleanup. These variables persist without a health check. An offline bridge can then break requests. Restart Magpie and turn off automatic environment configuration while the plugin is enabled, or close Magpie and run the developer CLI’s `rollback` command. The recovery journal survives incomplete restoration. `doctor` reports `windowsEnvApplied` and `windowsEnvStale` without printing the registry values. Automated Windows tests use a simulated registry and injected process runners.
+强制结束进程或断电可能中断清理。Windows 用户变量持久生效，启动时没有登录脚本的健康检查，因此桥接服务离线时可能导致请求失败。可重启 Magpie，保持插件启用，关闭自动配置并保存。也可先关闭 Magpie，再运行命令行工具的 `rollback`。恢复未完成时保留恢复记录，`doctor` 通过 `windowsEnvApplied` 和 `windowsEnvStale` 报告状态，不输出注册表值。
 
-### Developer operations
+### 开发者命令行
 
-The [optional developer CLI](./bin/magpie-agy-bridge.mjs) supports explicit setup and rollback under both `magpie-agy-byom` and its original alias `magpie-agy-bridge`. On `start` it looks up Magpie options by the new package name first, then the original name, then the local package root. The private state directory keeps its original name so existing backups remain available. `apply --sync-settings` is a separate one-time mode. It skips settings writes when the native agent marker is present. Rollback uses hashes to preserve edited CLI rows and defers settings cleanup during native ownership. Automatic hook removal preserves pending CLI cleanup and private backups.
+[命令行工具](./bin/magpie-agy-bridge.mjs)同时提供 `magpie-agy-byom` 和旧别名 `magpie-agy-bridge`。执行 `start` 时依次用新包名、旧包名、本地包根目录查找 Magpie 选项。手动配置和恢复可先用 `--dry-run` 预览。
 
-## Routing and trust boundaries
+`apply --sync-settings` 只同步一次，使用单独的 `magpie-bridge/` 键前缀。发现 `magpieAgyBridgeConnected: true` 时，即使共享模型为空，命令行也会跳过设置写入并推迟旧条目的回滚，直至断开智能体连接。回滚通过哈希校验保留用户已修改的条目。自动撤销环境配置时，待清理的命令行记录和私有备份会保留。
 
-The listener accepts matching loopback Host headers and rejects foreign browser origins. It exposes no control API or CORS access. Loopback limits reachability and provides no client authentication. Another local process could consume quota or impersonate a healthy listener. Keep the computer and local ports trusted.
+## 验证范围
 
-| Request | Behavior |
+[自动化测试](./test/)覆盖回环路由、模型标识、宿主退出和临时用户目录中的配置恢复。Windows 测试使用模拟注册表和进程执行器。[冒烟测试](./scripts/live-smoke.mjs)使用模拟的 Google 服务和真实的 Magpie 网关。验证新版 Antigravity 的模型选择器仍需登录桌面客户端进行实测。
+
+## 致谢与参考项目
+
+| 项目 | 借鉴内容 |
 | --- | --- |
-| `GET /` | Return a script-free, uncached status page with endpoints and aggregate counters. |
-| `GET /healthz` | Return HTTP 200 with `{ "ok": true }`. This checks listener availability only. |
-| `GET /status` | Return host, port, health and catalog statistics. |
-| `POST /v1internal:fetchAvailableModels` | Ask Google first and merge Magpie rows into successful catalogs. Preserve official failures. |
-| `POST /v1internal:generateContent`, `streamGenerateContent`, `countTokens` | Preserve native or unknown envelopes for Google. Translate mapped models to the Magpie Gemini API. Token counts stay raw. |
-| Other `/v1internal:*` and `/v1internal/…` paths | Forward to Google, including session, account and experiment calls. |
-| `GET /v1beta/models` and `POST /v1beta/models/<id>:<action>` | Use Magpie’s direct Gemini format. Also accept `/v1/models` and `/models`. Preserve raw JSON and SSE. |
-
-Google defaults to `https://daily-cloudcode-pa.googleapis.com`. The optional CLI also accepts supported Google Cloud Code HTTPS hosts or a loopback official test fixture. Use synthetic data with local fixtures because Google headers are retained. The server rejects self-proxy and shared upstream ports, including loopback aliases, and does not follow upstream redirects.
-
-For Magpie, the bridge builds fresh headers from `content-type`, `accept` and `user-agent`, and carries only `alt=sse` from the query. Authorization, cookies, API keys and Google-specific headers stay out of these requests. Selected prompts, attachments and tool data reach the chosen provider.
-
-## Picker and generation
-
-[Discovery](./src/catalog.mjs) prefers Magpie’s `/v1/models` and falls back to `/v1beta/models`. Concurrent refreshes share a request and the default cache lifetime is 15 seconds. A discovery failure leaves Google’s catalog usable. The merge preserves native rows, quotas, default selection and sorting. Native aliases take priority. An advertised Magpie remaining fraction of `1` is a compatibility value and says nothing about actual provider quota.
-
-For example, a high-effort model can use picker key `magpie/provider/demo-high`, URL `gemini-api://provider/demo@high` and an unused placeholder such as `MODEL_PLACEHOLDER_M334`. The allocator skips occupied slots in M334–399 and M738–1650 and preserves previous assignments when possible. It waits for a native catalog before assigning slots and omits variants that do not fit. The default variant follows the advertised preference, then high, then the first supported level. The suffix distinguishes `xhigh`, `max` and `ultra` even though all three map to picker level 4.
-
-[Protocol translation](./src/protocol.mjs) sends the inner Cloud Code request to a route such as `/v1beta/models/provider/demo:high:generateContent`. It preserves tools, thought signatures and explicit reasoning settings. JSON responses are wrapped once under `response`. Each complete SSE event is wrapped and flushed as it arrives. The parser handles split UTF-8, multiline data and either line ending, and omits `[DONE]`. Google-shaped errors stay at the top level. The bridge never executes tools.
-
-[Automated tests](./test/) exercise loopback routing, model identity, host retirement and disposable home directories. The [smoke script](./scripts/live-smoke.mjs) uses a mock Google service and a live Magpie gateway. A signed-in desktop session is still required to confirm picker compatibility for a new Antigravity release.
+| **[minhdevtry/agy-byom](https://github.com/minhdevtry/agy-byom)** | 主要灵感与协议参考，包括 `v1internal` 模型列表合并、`MODEL_PLACEHOLDER_M*` 槽位分配、Cloud Code 与 `gemini-api://` 双入口路由及跨平台设置 `CLOUD_CODE_URL` 的方式 |
+| **[yetone/magpie](https://github.com/yetone/magpie)** | 本机 AI 网关和原生插件运行环境，包括 `agent`、`panels` 与 Bun `main` 宿主 |
+| **[google-gemini/gemini-cli](https://github.com/google-gemini/gemini-cli)** | Cloud Code `v1internal` 请求、响应及 SSE 事件格式 |
+| **[NoeFabris/opencode-antigravity-auth](https://github.com/NoeFabris/opencode-antigravity-auth)** | `fetchAvailableModels` 接口约定 |

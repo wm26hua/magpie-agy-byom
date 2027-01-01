@@ -1,7 +1,7 @@
 {
   "name": "magpie-agy-byom",
   "version": "0.1.0",
-  "description": "Magpie plugin & lightweight v1internal bridge for Google Antigravity — use local Magpie models while preserving native Google Gemini models.",
+  "description": "通过 Magpie 网关为 Google Antigravity 接入更多模型，支持 v1internal 协议并保留原生 Google Gemini 模型。",
   "author": "wm26hua",
   "license": "MIT",
   "repository": {
@@ -27,8 +27,8 @@
   "magpie": {
     "name": "Antigravity Bridge",
     "summary": {
-      "en": "Use local Magpie models in Google Antigravity while keeping native Gemini models, subagents, and swarm intact.",
-      "zh": "在 Google Antigravity 中接入本机 Magpie 模型，同时完整保留原生 Google Gemini 模型、子智能体与蜂群。"
+      "zh": "在 Google Antigravity 中使用本机 Magpie 网关提供的模型，保留原生 Gemini 模型、子智能体和 /swarm。",
+      "en": "Use models from your local Magpie gateway in Google Antigravity alongside native Gemini models, subagents, and /swarm."
     },
     "agent": "./plugin/agent.js",
     "panels": [

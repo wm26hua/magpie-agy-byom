@@ -1,80 +1,89 @@
 # magpie-agy-byom
 
-Choose models from your local Magpie gateway in Google Antigravity alongside native Gemini models. Keep your Google sign-in and quota information. The plugin appears as **Antigravity Bridge** and runs inside Magpie’s Bun host on `127.0.0.1:3426`.
+在 Google Antigravity 的模型选择器里，直接选用本机 Magpie 网关提供的模型。插件在 Magpie 中显示为 **Antigravity Bridge**，保留原生 Google Gemini 模型、登录状态和配额信息，子智能体与 `/swarm` 仍由 Antigravity 管理。
 
-## Magpie GUI One-Click Install
+## 一键安装
 
-**Plugins → Discover → Have one in mind? → Install → `wm26hua/magpie-agy-byom`**
+**Magpie 图形界面**　Plugins → Discover → Have one in mind? → Install → `wm26hua/magpie-agy-byom`
 
-Leave the Discover search box empty. Under **Have one in mind?**, click **Install**, paste `wm26hua/magpie-agy-byom` and confirm.
+在 **Discover** 页留空搜索框，点击 **Have one in mind?** 下的 **Install**，粘贴 `wm26hua/magpie-agy-byom` 并确认。全程无需打开终端。
 
-If you prefer the CLI, run this command once.
+也可以用 Magpie 命令行安装，两种方式任选其一。
 
 ```sh
 magpie plugin add wm26hua/magpie-agy-byom
 ```
 
-### Enable and connect
+## 安装后三步启用
 
-Fully quit Antigravity. You’ll need Magpie v0.1.6571 with Bun available, a running local gateway and at least one chat model shared with agents. **Linux and macOS** need `curl` and a writable login profile. **Windows** uses Windows PowerShell and sets environment variables for the current user. See [what changes on your computer](#what-changes-on-your-computer).
+请先完全退出 Antigravity，启动本机 Magpie 网关，并确认至少有一个聊天模型可供智能体使用。本插件按 Magpie v0.1.6571 的插件接口开发，使用 Magpie 的 Bun 宿主运行，无第三方 npm 依赖，无需单独安装 Node.js 或启动后台服务。
 
-1. In **Settings → Plugins**, turn on **Antigravity Bridge**. Magpie starts the listener and configures the environment automatically. Check the [read-only status page](http://127.0.0.1:3426/) on the same computer.
-2. In **Agents → Antigravity Bridge**, choose **Magpie** and connect. The agent named **Antigravity** is a separate built-in integration.
-3. Reopen Antigravity, start a new chat and select a model.
+1. **打开插件开关。** 在 Magpie 的 **设置 → 插件（Settings → Plugins）** 中启用 **Antigravity Bridge**。插件会启动桥接服务并自动配置环境。打开本机的[只读状态页](http://127.0.0.1:3426/)即可确认服务是否已启动。
+2. **连接智能体。** 在 **智能体（Agents）→ Antigravity Bridge** 中选择 **Magpie**，点击 **连接（Connect）**。注意区分名称相近的内置智能体 **Antigravity**。
+3. **重新启动 Antigravity。** 新建对话，打开模型选择器，选择 Magpie 模型或原生 Gemini 模型。
 
-## Daily use
+日常使用时先启动 Magpie，再打开 Antigravity。对话期间请保持 Magpie 运行。桥接服务只监听本机的 `127.0.0.1:3426`，模型请求和状态页共用这一个端口。Magpie 网关默认使用 `3425`。
 
-Start Magpie before Antigravity and keep it running during chats. No bridge scripts, npm installation or terminal commands are needed after setup. Change model visibility and names in Magpie. Magpie updates connected agent entries automatically. If a model is missing, check sharing for **Antigravity Bridge** and reopen the picker. A newly started bridge can show zero cached models until the first discovery request.
+### 如果模型没有出现
 
-Native Google requests continue to Google. Requests for Magpie models go to the local Magpie gateway and its chosen provider, including the prompts, attachments and tools you send. The bridge strips Google credentials from those requests. Use trusted local software and keep the listener private. Other local processes can send requests and consume quota.
+- **状态页打不开**　确认插件开关已打开，`3426` 端口没有被其他程序占用。保存设置后若插件尚未重新加载，可重启 Magpie。
+- **缓存模型数为 0**　桥接服务首次收到模型查询后才会填充缓存。打开模型选择器，再刷新状态页。状态页显示“运行中”只表示桥接服务已启动。
+- **缺少某个模型**　在 Magpie 中检查该模型是否已共享给 **Antigravity Bridge**，并确认智能体已连接。更名或调整共享范围后，Magpie 会自动同步。等缓存过期后再打开模型选择器。
 
-## Settings
+## 插件设置
 
-In **Settings → Plugins → Antigravity Bridge**, save changes and let Magpie reload the plugin. If the previous values are still active, restart Magpie. Fully quit and reopen Antigravity after environment changes. The panel includes **Copy read-only status URL**.
+在 **设置 → 插件 → Antigravity Bridge** 中修改并保存。Magpie 重新加载插件后设置生效。更改环境配置后，请完全退出并重新打开 Antigravity。面板中的 **复制只读状态页地址** 可用于在浏览器里查看运行状态。
 
-| Setting | Default | Allowed values |
+| 设置 | 默认值 | 说明 |
 | --- | --- | --- |
-| Magpie gateway port | `3425` | `1024`–`65535`, excluding the bridge port `3426` |
-| Request timeout | `120000` ms | `5000`–`600000` ms, including streams |
-| Model catalog cache | `15000` ms | `1000`–`300000` ms |
-| Auto-configure Antigravity environment | On | Uncheck and save to remove the login hook or restore managed Windows variables on reload |
+| Magpie 网关端口 | `3425` | 与本机网关端口一致，范围为 `1024` 至 `65535`，保留端口 `3426` 除外 |
+| 请求超时 | `120000` 毫秒 | `5000` 至 `600000` 毫秒，包含流式响应时间 |
+| 模型列表缓存时间 | `15000` 毫秒 | `1000` 至 `300000` 毫秒，过期后在下次查询时刷新 |
+| 自动配置 Antigravity 环境 | 开启 | 对应 `autoConfigureShellHook`。取消勾选并保存后，插件会在重新加载时撤销环境配置 |
 
-### What changes on your computer
+### 各系统会改动什么
 
-- **Linux and macOS** use a marked block in `~/.zlogin` for zsh, an existing `~/.bash_profile` for bash, or `~/.profile` otherwise. It sets endpoints only while Antigravity resolves its environment and the local bridge answers a health check within half a second.
-- **Windows** sets `CLOUD_CODE_URL` and `GOOGLE_GEMINI_BASE_URL` under `HKCU\Environment`. These settings affect newly started programs for your user account. The plugin records prior values before applying changes and restores values it still owns on normal shutdown. Launch Antigravity from the Start menu or Explorer after enabling or disabling. Existing terminals can retain the previous environment.
+插件通过 `CLOUD_CODE_URL` 和 `GOOGLE_GEMINI_BASE_URL` 将 Antigravity 的请求指向本机桥接服务。
 
-See [environment setup and recovery](./DESIGN.md#environment-setup) for details.
+| 系统 | 自动配置方式 | 撤销方式 |
+| --- | --- | --- |
+| Linux、macOS | 需要 `curl` 和可写的登录配置文件。插件在 zsh 的 `~/.zlogin`、bash 已有的 `~/.bash_profile` 或 `~/.profile` 中加入带标记的代码块。仅当 Antigravity 读取启动环境且桥接服务在 0.5 秒内通过健康检查时，才会设置变量。 | 取消勾选并保存，重新加载插件后移除启用标记和登录代码块，保留备份。 |
+| Windows | 通过 Windows PowerShell 修改 `HKCU\Environment` 下的当前用户环境变量。该用户随后启动的其他程序也可能继承这些值。 | 取消勾选并保存，或让插件正常退出。插件会恢复仍由它管理的变量，保留外部修改。已有终端可能沿用旧值，请从开始菜单或资源管理器重新打开 Antigravity。 |
 
-## Disable or uninstall
+详见[环境配置与恢复](./DESIGN.md#环境配置与恢复)，其中也说明了如何处理旧版 `AICODE_ENDPOINT_URL` 设置。
 
-- **To disable the plugin temporarily**, turn it off. Magpie disconnects the agent, restores its managed settings and retires the host. On Windows the plugin restores managed variables before closing the listener. The Linux/macOS hook stays on disk and leaves the environment alone while the bridge is offline. Fully quit and reopen Antigravity. Reconnect the agent after re-enabling the plugin.
-- **To uninstall**, clear **Auto-configure Antigravity environment** and save while the plugin is still on. Let Magpie reload the plugin, or restart Magpie with it enabled. Then disconnect **Antigravity Bridge** in Agents, remove the plugin in Settings and relaunch Antigravity. Keep any private profile backups under `~/.config/magpie-agy-bridge/backups/` secure.
+### 暂停使用或卸载
 
-**After a Windows crash**, user variables can still point at an offline bridge. Restart Magpie with the plugin enabled, then clear the environment checkbox and save to restore the previous values. Alternatively, with Magpie closed and Node.js 22+ installed, run `node ./bin/magpie-agy-bridge.mjs rollback` from the checkout. Fully quit and reopen Antigravity afterwards.
+- **临时停用**　关闭插件开关。Magpie 会断开智能体连接、还原其管理的设置并停止桥接服务。Linux 和 macOS 会保留登录代码块，服务离线时它不会改写环境。重启 Antigravity 后即可继续使用原生模型。再次启用时，请重新连接智能体。
+- **卸载插件**　先保持插件开启，取消勾选 **自动配置 Antigravity 环境** 并保存。等插件重新加载后，在 **Agents** 中断开 **Antigravity Bridge**，再到插件设置中卸载并重启 Antigravity。请妥善保管 `~/.config/magpie-agy-bridge/backups/` 中可能含有私人配置的备份。
+- **Windows 异常退出后恢复**　断电或强制结束进程可能使变量仍指向离线的桥接服务。重新启动 Magpie 并启用插件，取消勾选自动配置选项后保存。开发者也可关闭 Magpie，在源码目录用 Node.js 22 或更高版本运行 `node ./bin/magpie-agy-bridge.mjs rollback`。恢复后请重新启动 Antigravity。
 
-## Development
+## 数据与安全
 
-To install a local checkout of [wm26hua/magpie-agy-byom](https://github.com/wm26hua/magpie-agy-byom), run `magpie plugin add ./magpie-agy-byom` from its parent directory and keep the checkout in place.
+- 原生模型、账号和会话请求继续发往 Google。选择 Magpie 模型时，提示词、附件和工具调用数据会经本机网关发送给所选的模型服务商。请先确认该服务商适合处理这些数据。
+- 转发到 Magpie 时，桥接服务会过滤 Google 的授权头、Cookie、API 密钥和其他专用请求头，查询参数只保留 `alt=sse`。桥接服务本身不执行工具。
+- 状态页只显示本机地址和统计数字，无脚本、无操作按钮、无跨域访问权限。桥接服务不对本机进程进行身份验证，其他本机程序也可能发起请求、消耗配额。请勿把端口转发到外网。
 
-The optional developer tools require Node.js 22+. Run them from the repository root. The package has no npm dependencies.
+## 开发与测试（可选）
+
+从源码安装时，在仓库的上级目录运行 `magpie plugin add ./magpie-agy-byom`，并保留源码目录。以下命令在仓库根目录运行，需要 Node.js 22 或更高版本。
 
 ```sh
 npm test
 npm run smoke -- --skip-live-gen
 ```
 
-The tests use temporary homes and local fixtures. The smoke check uses a mock Google service and your live Magpie catalog. **`npm run smoke` without `--skip-live-gen` sends real generation requests and may consume quota.**
+`npm test` 使用临时用户目录和本机模拟服务。第二条命令使用模拟的 Google 服务，读取真实的 Magpie 模型列表，跳过实际生成。**直接运行 `npm run smoke` 会向模型服务商发送三次真实生成请求，可能消耗配额。**
 
-For a standalone development listener, stop the plugin first and run `npm start`. Run `node ./bin/magpie-agy-bridge.mjs help` for diagnostics and optional manual setup. See the [design notes](./DESIGN.md) for protocol details, failure modes and compatibility limits.
+若要单独调试桥接服务，请先停用插件，再运行 `npm start`。运行 `node ./bin/magpie-agy-bridge.mjs help` 可查看诊断、手动配置和回滚命令。协议、兼容范围和测试限制见[设计说明](./DESIGN.md)。
 
-## Acknowledgments / 致谢与参考项目
+## 致谢与参考项目
 
-- **[minhdevtry/agy-byom](https://github.com/minhdevtry/agy-byom)** provided the core inspiration and protocol reference for merging `v1internal` catalogs, allocating `MODEL_PLACEHOLDER_M*` slots, routing both Cloud Code and `gemini-api://` requests, and setting `CLOUD_CODE_URL` across platforms.
-- **[yetone/magpie](https://github.com/yetone/magpie)** provides the local AI gateway and native plugin runtime, including `agent`, `panels` and the Bun `main` host.
-- **[google-gemini/gemini-cli](https://github.com/google-gemini/gemini-cli)** documents the Cloud Code `v1internal` request, response and server-sent event (SSE) formats in its client implementation.
-- **[NoeFabris/opencode-antigravity-auth](https://github.com/NoeFabris/opencode-antigravity-auth)** served as a reference for the `fetchAvailableModels` contract.
+- **[minhdevtry/agy-byom](https://github.com/minhdevtry/agy-byom)** 是本项目的主要灵感来源。`v1internal` 模型列表合并、`MODEL_PLACEHOLDER_M*` 槽位分配、Cloud Code 与 `gemini-api://` 双入口路由，以及跨平台设置 `CLOUD_CODE_URL` 的方案均参考了该项目。
+- **[yetone/magpie](https://github.com/yetone/magpie)** 提供本机 AI 网关和原生插件运行环境，包括 `agent`、`panels` 与 Bun `main` 宿主。
+- **[google-gemini/gemini-cli](https://github.com/google-gemini/gemini-cli)** 的客户端实现为 Cloud Code `v1internal` 请求、响应及服务器发送事件（SSE）的格式提供了参考。
+- **[NoeFabris/opencode-antigravity-auth](https://github.com/NoeFabris/opencode-antigravity-auth)** 为 `fetchAvailableModels` 接口的请求和响应结构提供了参考。
 
-## License
+## 许可证
 
-[MIT](./LICENSE) © 2027 wm26hua.
+[MIT](./LICENSE) © 2027 wm26hua

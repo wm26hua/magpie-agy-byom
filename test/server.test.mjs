@@ -302,6 +302,10 @@ test('the read-only status page is script-free, uncached and restricted to loopb
   assert.equal(response.headers.get('access-control-allow-origin'), null);
   assert.equal(response.headers.get('content-security-policy'), "default-src 'none'; style-src 'unsafe-inline'");
   const html = await response.text();
+  assert.match(html, /<html lang="zh-CN">/);
+  assert.match(html, /桥接服务运行中/);
+  assert.match(html, /缓存模型数<\/dt><dd>0<\/dd>/);
+  assert.match(html, /模型路由数<\/dt><dd>0<\/dd>/);
   assert.ok(html.includes(new URL(base).host));
   assert.ok(html.includes(new URL(magpieUrl).host));
   assert.doesNotMatch(html, /fixture-|x-goog-|authorization|cookie|\son\w+\s*=|<(?:script|form|button)\b/i);

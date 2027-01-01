@@ -26,8 +26,11 @@ async function listen(t, port = 0) {
 }
 
 test('Magpie Discover sees both localized summaries and a single host function', () => {
-  const { name, magpie } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const { name, description, magpie } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(name, 'magpie-agy-byom');
+  assert.match(description, /\p{Script=Han}/u);
+  assert.match(magpie.summary.zh, /\p{Script=Han}/u);
+  assert.doesNotMatch(magpie.summary.en, /\p{Script=Han}/u);
   for (const locale of ['en', 'zh']) {
     const summary = magpie.summary[locale];
     assert.equal(typeof summary, 'string');

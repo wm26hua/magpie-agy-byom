@@ -245,10 +245,10 @@ function sendStatusPage(res, bridge, gateway, { cachedModelCount, routeCount }) 
     'x-content-type-options': 'nosniff',
   });
   res.end(`<!doctype html>
-<html lang="en"><head>
+<html lang="zh-CN"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Antigravity Bridge · Magpie</title>
+<title>Antigravity Bridge 运行状态 · Magpie</title>
 <style>
 :root{color-scheme:light dark;font:100%/1.5 system-ui,sans-serif}
 main{max-width:30rem;margin:10vh auto;padding:1rem}
@@ -257,13 +257,14 @@ small{color:light-dark(#087465,#80e2cc);font-weight:600}
 dl{display:grid;grid-template-columns:auto 1fr;gap:.8rem 1rem;font-variant-numeric:tabular-nums}
 dd{margin:0;text-align:right;overflow-wrap:anywhere}
 </style></head><body><main>
-<small>Magpie · Running</small>
+<small>桥接服务运行中</small>
 <h1>Antigravity Bridge</h1>
 <dl>
-  <dt>Bridge</dt><dd><code>${bridge}</code></dd>
-  <dt>Magpie gateway</dt><dd><code>${gateway}</code></dd>
-  <dt>Cached models</dt><dd>${cachedModelCount}</dd>
-  <dt>Model routes</dt><dd>${routeCount}</dd>
+  <dt>桥接地址</dt><dd><code>${bridge}</code></dd>
+  <dt>Magpie 网关</dt><dd><code>${gateway}</code></dd>
+  <dt>缓存模型数</dt><dd>${cachedModelCount}</dd>
+  <dt>模型路由数</dt><dd>${routeCount}</dd>
 </dl>
+<p>此页仅供查看。首次查询模型列表后，刷新页面即可查看缓存统计。</p>
 </main></body></html>`);
 }

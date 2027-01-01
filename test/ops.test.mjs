@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
 import { isDeepStrictEqual, promisify } from 'node:util';
+import { runInNewContext } from 'node:vm';
 import {
   applyBridge, cleanupWindowsEnvSync, getPaths, resolveLoginProfile,
   rollbackBridge, runDoctor, syncShellHookPreference,
@@ -59,12 +60,44 @@ test('the root package registers one host, an agent and a sandboxed settings pan
   assert.doesNotMatch(html, /\son\w+\s*=|<form\b/i);
   assert.match(html, /id="autoConfigureShellHook"[^>]*type="checkbox"[^>]*checked/);
   assert.match(html, /data-copy="http:\/\/127\.0\.0\.1:3426\/"/);
-  assert.match(html, /自动配置 Antigravity 环境/);
-  assert.match(html, /Windows sets user environment variables/);
+  assert.match(html, /<html lang="zh-CN">/);
+  assert.match(html, /data-en="Auto-configure Antigravity environment">自动配置 Antigravity 环境</);
+  assert.match(html, /data-en="Save settings">保存设置</);
+  assert.match(html, /data-en="Loading settings…">正在读取设置…</);
   const settingsScript = read(new URL('settings.js', new URL(panel.file, dir)));
   assert.doesNotMatch(settingsScript, /\b(fetch|WebSocket|XMLHttpRequest)\s*\(/);
   for (const api of ['magpie.ready', 'magpie.options.get', 'magpie.options.set', 'magpie.copy']) {
     assert.ok(settingsScript.includes(api));
+  }
+});
+
+test('settings default to Chinese and follow explicit English locale changes, including live messages', async () => {
+  const fields = new Map();
+  function getElementById(id) {
+    if (!fields.has(id)) fields.set(id, { dataset: {}, addEventListener(event, cb) { this[event] = cb; } });
+    return fields.get(id);
+  }
+  const save = getElementById('save');
+  save.textContent = '保存设置';
+  save.dataset.en = 'Save settings';
+  const document = {
+    documentElement: {}, getElementById,
+    querySelectorAll: selector => selector === '[data-en]' ? [save] : [],
+  };
+  let setTheme;
+  const magpie = { options: { get: async () => ({}) }, onTheme(cb) { setTheme = cb; } };
+  await runInNewContext(read(new URL('../plugin/ui/settings.js', import.meta.url)), { document, magpie });
+  assert.equal(document.documentElement.lang, 'zh-CN');
+  assert.equal(save.textContent, '保存设置');
+  getElementById('fields').input();
+  const notice = getElementById('notice');
+  assert.equal(notice.textContent, '有未保存的更改');
+  for (const lang of ['en', 'zh-CN', 'en-US', 'fr']) {
+    setTheme({ lang });
+    const english = lang === 'en' || lang === 'en-US';
+    assert.equal(document.documentElement.lang, english ? 'en' : 'zh-CN');
+    assert.equal(save.textContent, english ? 'Save settings' : '保存设置');
+    assert.equal(notice.textContent, english ? 'Unsaved changes' : '有未保存的更改');
   }
 });
 
