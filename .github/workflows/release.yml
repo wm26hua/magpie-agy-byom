@@ -1,0 +1,71 @@
+name: Google transport release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Check release version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Expected tag v$version" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Build single-binary archives and checksums
+        run: |
+          mkdir dist
+          for os in linux darwin windows; do
+            for arch in amd64 arm64; do
+              name="google-transport-v$VERSION-$os-$arch"
+              binary="$name"
+              if [[ "$os" == windows ]]; then binary+='.exe'; fi
+              node scripts/build-transport.mjs --os "$os" --arch "$arch" --out "$RUNNER_TEMP/$binary"
+              if [[ "$os" == windows ]]; then
+                python3 -m zipfile -c "dist/$name.zip" "$RUNNER_TEMP/$binary"
+              else
+                tar -czf "dist/$name.tar.gz" -C "$RUNNER_TEMP" "$binary"
+              fi
+            done
+          done
+          cd dist
+          sha256sum *.tar.gz *.zip > checksums.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: google-transport
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: google-transport
+      - name: Publish versioned archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check checksums.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes checksums.txt *.tar.gz *.zip

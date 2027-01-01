@@ -1,16 +1,22 @@
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
+import { buffer as readBuffer, json as readJson } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
-import { ModelCatalog } from './catalog.mjs';
-import { isLoopback, loadConfig } from './config.mjs';
+import { promisify } from 'node:util';
+import { unzip } from 'node:zlib';
+import { createCatalogManager } from './catalog.mjs';
+import { isLoopback, loadConfig, loopbackPort } from './config.mjs';
+import { createGoogleTransport } from './google-transport.mjs';
 import {
-  buildMagpieGeneratePath, buildMagpieHeaders, buildOfficialHeaders, formatGoogleError,
+  buildMagpieGeneratePath, buildMagpieHeaders, buildOfficialHeaders, filterUpstreamResponseHeaders, formatGoogleError,
   parseDirectGeminiPath, pipeGeminiSseAsV1Internal, unwrapV1InternalRequest, wrapV1InternalResponse,
 } from './protocol.mjs';
+import { createSignatureStore } from './signatures.mjs';
 
 const MODEL_ACTIONS = new Set(['generateContent', 'streamGenerateContent', 'countTokens']);
 const MAX_ENVELOPE_BYTES = 64 * 1024 * 1024;
+const decompress = promisify(unzip);
 
 // A system's ephemeral port range can overlap the Fetch standard's blocked ports.
 // https://fetch.spec.whatwg.org/#port-blocking (unprivileged ports only)
@@ -30,8 +36,8 @@ export async function listenLoopback(server, port, host) {
   throw new Error('Unable to allocate an HTTP-compatible ephemeral port');
 }
 
-function sendJson(res, status, data) {
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+function sendJson(res, status, data, headers) {
+  res.writeHead(status, { ...headers, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
   res.end(JSON.stringify(data));
 }
 
@@ -39,18 +45,21 @@ function fail(res, code, message, status) {
   sendJson(res, code, formatGoogleError(code, message, status));
 }
 
-async function relay(upstream, res, signal) {
-  // fetch decodes compressed bodies. Never pair decoded bytes with the upstream encoding/length.
-  const headers = buildOfficialHeaders(upstream.headers);
-  delete headers['content-encoding'];
-  const cookies = upstream.headers.getSetCookie();
-  if (cookies.length) headers['set-cookie'] = cookies;
-  res.writeHead(upstream.status, headers);
-  if (!upstream.body) return res.end();
-  await pipeline(Readable.fromWeb(upstream.body), res, { signal });
+function responseHeaders({ headers, transport }) {
+  return filterUpstreamResponseHeaders(headers, { preserveEncoding: transport === 'go' });
 }
 
-async function readEnvelope(req, res) {
+function responseBody(upstream, onChunk) {
+  return Readable.fromWeb(upstream.body).on('data', onChunk);
+}
+
+async function relay(upstream, res, { signal, onChunk }) {
+  res.writeHead(upstream.status, responseHeaders(upstream));
+  if (!upstream.body) return res.end();
+  await pipeline(responseBody(upstream, onChunk), res, { signal });
+}
+
+async function readRequestBody(req, res) {
   const chunks = [];
   let size = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
@@ -62,10 +71,13 @@ async function readEnvelope(req, res) {
     }
     chunks.push(chunk);
   }
-  const bytes = Buffer.concat(chunks, size);
+  return Buffer.concat(chunks, size);
+}
+
+function readEnvelope(bytes, res) {
   try {
     const json = JSON.parse(bytes);
-    if (json && typeof json === 'object' && !Array.isArray(json)) return { bytes, json };
+    if (json && typeof json === 'object' && !Array.isArray(json)) return json;
   } catch {
     // JSON errors can contain snippets of the prompt. Return a fixed message instead.
   }
@@ -73,143 +85,196 @@ async function readEnvelope(req, res) {
   return null;
 }
 
-function directTarget(rawModel) {
-  const suffix = /[@:](none|low|medium|high|xhigh|max|ultra)$/i.exec(rawModel);
-  return suffix
-    ? { magpieModelId: rawModel.slice(0, suffix.index), effort: suffix[1].toLowerCase() }
-    : { magpieModelId: rawModel };
+function isCrossSitePost({ method, headers }) {
+  if (method !== 'POST') return false;
+  const site = headers['sec-fetch-site'];
+  const mode = headers['sec-fetch-mode'];
+  if (site !== undefined && site !== 'none' && site !== 'same-origin') return true;
+  if (site === 'same-origin' || headers.origin || !mode || mode === 'same-origin') return false;
+  // Node's fetch sends `cors` even on server-to-server requests, without Site or Origin.
+  return mode !== 'cors' || site !== undefined;
+}
+
+function directList(models, apiVersion) {
+  if (apiVersion === 'v1') return { object: 'list', data: models.map(({ id }) => ({ id, object: 'model' })) };
+  return { models: models.map(model => ({
+    name: `models/${model.id}`, displayName: model.displayName,
+    inputTokenLimit: model.contextWindow, outputTokenLimit: model.maxOutputTokens,
+    supportedGenerationMethods: [...MODEL_ACTIONS],
+  })) };
 }
 
 export function createBridgeServer(options = {}) {
-  const config = Object.freeze(loadConfig(options));
-  const gateway = new URL(config.magpieUrl);
-  const officialServer = new URL(config.officialUrl);
-  // Different loopback names can reach one socket. Separate the credential-bearing
-  // destination by effective port, including implicit HTTP and HTTPS defaults.
-  const upstreamPorts = [gateway, officialServer]
-    .filter(url => isLoopback(url.hostname))
-    .map(url => Number(url.port || (url.protocol === 'https:' ? 443 : 80)));
-  if (new Set(upstreamPorts).size !== upstreamPorts.length) {
-    throw new Error('Official and Magpie endpoints must use separate loopback ports');
-  }
+  const env = options.env ?? process.env;
+  const config = Object.freeze(loadConfig(options, env));
+  // Different loopback names can reach one socket, including on implicit HTTP(S) ports.
+  const officialPort = loopbackPort(config.officialUrl);
+  const gatewayPort = loopbackPort(config.magpieUrl);
+  if (gatewayPort === officialPort) throw new Error('Official and Magpie endpoints must use separate loopback ports');
+  const upstreamPorts = [gatewayPort, officialPort];
   if (upstreamPorts.includes(config.port)) throw new Error('The listening port must differ from upstream ports');
   const fetchImpl = options.fetchImpl ?? fetch;
-  const catalog = new ModelCatalog({
-    magpieUrl: config.magpieUrl,
-    modelPrefix: config.modelPrefix,
-    cacheTtlMs: config.catalogCacheTtlMs,
-    timeoutMs: Math.min(5000, config.requestTimeoutMs),
-    fetchImpl,
-  });
+  let catalog, signatures, googleTransport;
 
-  async function handle(req, res, signal) {
+  async function sendPicker(response, res, { catalog, onChunk }) {
+    // Keep the upstream bytes until we know we can actually change the picker.
+    // Only the Go transport delivers raw compressed bytes. Fetch has decoded them.
+    const headers = responseHeaders(response);
+    const bytes = await readBuffer(responseBody(response, onChunk));
+    const original = () => res.writeHead(response.status, headers).end(bytes);
+    const encoding = headers['content-encoding']?.toLowerCase() ?? 'identity';
+    if (draining || !['identity', 'gzip', 'deflate'].includes(encoding)) return original();
+    let doc;
+    try {
+      const json = encoding === 'identity' ? bytes : await decompress(bytes, { maxOutputLength: MAX_ENVELOPE_BYTES });
+      doc = JSON.parse(json);
+    } catch {
+      return original();
+    }
+    const merged = await catalog.mergeAvailableModels(doc);
+    // A draining host can no longer publish new slots. Preserve unmodified
+    // envelopes, including Google errors, byte for byte.
+    if (draining || Object.keys(merged?.models ?? {}).length === Object.keys(doc?.models ?? {}).length) return original();
+    delete headers['content-encoding'];
+    return sendJson(res, response.status, merged, headers);
+  }
+
+  async function handle(req, res, activity) {
+    const { signal, onChunk, catalog, signatures, googleTransport } = activity;
     const { host, origin } = req.headers;
     const address = getAddress();
     const authority = new URL(address.url).host;
     const authorities = [`127.0.0.1:${address.port}`, `localhost:${address.port}`, authority];
     if (!authorities.includes(host) || req.headersDistinct.host?.length !== 1 ||
-        (req.headersDistinct.origin?.length ?? 0) > 1 || (origin !== undefined && origin !== `http://${host}`)) {
+        (req.headersDistinct.origin?.length ?? 0) > 1 || (origin !== undefined && origin !== `http://${host}`) ||
+        isCrossSitePost(req)) {
       return fail(res, 403, 'Local requests only', 'PERMISSION_DENIED');
     }
     const url = new URL(req.url, 'http://localhost');
     const path = url.pathname;
     const method = req.method;
-    if (method === 'GET' && path === '/') return sendStatusPage(res, authority, gateway.host, catalog.getStats());
-    if (method === 'GET' && path === '/healthz') return sendJson(res, 200, { ok: true });
-    if (method === 'GET' && path === '/status') {
-      return sendJson(res, 200, { ok: true, host: config.host, port: address.port, catalog: catalog.getStats() });
+    if (method === 'GET' && path === '/healthz') return sendJson(res, 200, { ok: true, service: 'magpie-agy-byom' });
+    if (method === 'GET' && (path === '/' || path === '/status')) {
+      const status = {
+        ok: true, host: config.host, port: address.port, listening: server.listening, shellMode: config.shellMode,
+        agentState: catalog.getAgentStatus(), slotsCount: catalog.slotsCount, signaturesCount: signatures.size(),
+        catalog: catalog.getStats(), googleTransport: googleTransport.getStatus(),
+      };
+      return path === '/' ? sendStatusPage(res, authority, status) : sendJson(res, 200, status);
     }
-
-    // Local bridge metadata must never reach either upstream.
-    for (const name of Object.keys(req.headers)) {
-      if (name.startsWith('x-bridge-')) delete req.headers[name];
-    }
-    const rawBody = method === 'GET' || method === 'HEAD' ? undefined : req;
-    const upstream = (destination, headers, body) => fetchImpl(destination, {
-      method, headers, body, signal, redirect: 'manual', duplex: 'half',
-    });
-    const official = (body = rawBody) => upstream(config.officialUrl + path + url.search, {
-      ...buildOfficialHeaders(req.headers), 'accept-encoding': 'identity',
-    }, body);
-    // Build the query from scratch as a Google API key or access token can also arrive here.
-    const alt = url.searchParams.get('alt') === 'sse' ? '?alt=sse' : '';
-    const magpie = (target, body = rawBody) => upstream(config.magpieUrl + target + alt,
-      buildMagpieHeaders(req.headers), body);
 
     const direct = parseDirectGeminiPath(path);
-    if (direct && method === 'GET' && direct.rawModel === null) {
-      return relay(await magpie(`/${direct.apiVersion}/models`), res, signal);
+    if (direct && method === 'GET' && !direct.rawModel) {
+      // Build both response formats from the same authorized rows as the picker.
+      const models = await catalog.getDirectModels();
+      return sendJson(res, 200, directList(models, direct.apiVersion));
     }
-    if (direct && method === 'POST' && direct.rawModel) {
-      const route = await catalog.ensureAndResolve(direct.rawModel) ?? directTarget(direct.rawModel);
-      let target;
-      try {
-        target = buildMagpieGeneratePath(route.magpieModelId, route.effort, direct.action);
-      } catch {
-        return fail(res, 400, 'Invalid Gemini model path', 'INVALID_ARGUMENT');
+    if (direct ? method !== 'POST' : !/^\/v1internal[:/]/.test(path)) {
+      return fail(res, 404, 'Unknown endpoint', 'NOT_FOUND');
+    }
+    const bytes = direct || method === 'GET' || method === 'HEAD' ? undefined : await readRequestBody(req, res);
+    if (bytes === null) return;
+    async function official() {
+      onChunk();
+      const { status, headers, bodyStream, transport } = await googleTransport.request({
+        method, path: path + url.search, headers: buildOfficialHeaders(req.headers, { preserveEncoding: true }),
+        bodyBuffer: bytes, timeoutMs: config.requestTimeoutMs, signal,
+      });
+      onChunk();
+      const response = { status, headers, body: bodyStream, transport };
+      if (method === 'POST' && path === '/v1internal:fetchAvailableModels' && status === 200 && bodyStream) {
+        return sendPicker(response, res, activity);
       }
-      return relay(await magpie(target), res, signal);
+      return relay(response, res, activity);
     }
-
-    if (!/^\/v1internal[:/]/.test(path)) return fail(res, 404, 'Unknown endpoint', 'NOT_FOUND');
-    if (method === 'POST' && path === '/v1internal:fetchAvailableModels') {
-      const response = await official();
-      if (!response.ok || !response.body) return relay(response, res, signal);
-      const doc = await response.json();
-      const merged = await catalog.mergeAvailableModels(doc);
-      return sendJson(res, response.status, merged);
+    const action = direct?.action ?? path.slice('/v1internal:'.length);
+    if (!direct && (method !== 'POST' || !path.startsWith('/v1internal:') || !MODEL_ACTIONS.has(action))) {
+      return official();
     }
-
-    const action = path.slice('/v1internal:'.length);
-    if (method !== 'POST' || !path.startsWith('/v1internal:') || !MODEL_ACTIONS.has(action)) {
-      return relay(await official(), res, signal);
-    }
-    const envelope = await readEnvelope(req, res);
-    if (!envelope) return;
-    const { json, bytes } = envelope;
-    const nested = (json.request ?? json).generateContentRequest;
-    const identifier = json.model ?? json.request?.model ?? nested?.model;
+    const json = direct ? null : readEnvelope(bytes, res);
+    if (!direct && !json) return;
+    const identifiers = direct ? [direct.rawModel] : [
+      json.model, json.request?.model, json.request?.generateContentRequest?.model, json.generateContentRequest?.model,
+    ].filter(id => id != null);
+    const [identifier, ...nested] = identifiers;
     const route = await catalog.ensureAndResolve(identifier);
+    const unavailable = () => fail(res, 400, 'Unknown or unavailable Magpie model', 'INVALID_ARGUMENT');
     if (!route) {
-      if (catalog.ownsIdentifier(identifier)) {
-        return fail(res, 400, 'Unknown or unavailable Magpie model', 'INVALID_ARGUMENT');
-      }
-      return relay(await official(bytes), res, signal);
+      if (direct || identifiers.some(id => catalog.isOwnedModelIdentifier(id))) return unavailable();
+      return official();
     }
 
-    const target = buildMagpieGeneratePath(route.magpieModelId, route.effort, action);
+    // Recheck after the asynchronous lookup. The agent can change the allowlist
+    // and its gateway together, even while a standalone discovery is running.
+    const gateway = catalog.agentGatewayUrl ?? config.magpieUrl;
+    const port = loopbackPort(gateway);
+    const matches = id => {
+      const current = catalog.resolveModel(id);
+      return current?.magpieModelId === route.magpieModelId && current.effort === route.effort;
+    };
+    if (port === address.port || port === officialPort || !matches(identifier) ||
+        nested.some(id => catalog.isOwnedModelIdentifier(id) && !matches(id))) return unavailable();
+    const target = buildMagpieGeneratePath(route.magpieModelId, route.effort, action, { literal: true });
+    // Rebuild the query so a Google key or access token cannot reach the gateway.
+    const alt = url.searchParams.get('alt') === 'sse' ? '?alt=sse' : '';
+    async function magpie(body) {
+      onChunk();
+      const response = await fetchImpl(gateway + target + alt, {
+        method, headers: buildMagpieHeaders(req.headers), body, signal, redirect: 'manual', duplex: 'half',
+      });
+      onChunk();
+      return response;
+    }
+    if (direct) return relay(await magpie(req), res, activity);
+
     let body;
     try {
-      body = action === 'countTokens'
-        ? unwrapV1InternalRequest(nested ?? json)
-        : unwrapV1InternalRequest(json, route);
+      body = unwrapV1InternalRequest(json, action === 'countTokens' ? undefined : route);
     } catch {
       return fail(res, 400, 'Invalid Gemini request', 'INVALID_ARGUMENT');
     }
-    const response = await magpie(target, JSON.stringify(body));
-    if (!response.ok || !response.body || action === 'countTokens') return relay(response, res, signal);
+    const scope = { sessionId: json.sessionId || json.request?.sessionId || null, baseModelId: route.magpieModelId };
+    if (config.thoughtSignatureStore) body = signatures.restoreInboundPayload(body, scope);
+    const response = await magpie(JSON.stringify(body));
+    if (!response.ok || !response.body || action === 'countTokens') return relay(response, res, activity);
+    const rewritePayload = payload => signatures.rewriteOutboundPayload(payload, scope);
+    const headers = responseHeaders(response);
     if (action === 'streamGenerateContent') {
       res.writeHead(response.status, {
+        ...headers,
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
         'x-accel-buffering': 'no',
       });
       res.flushHeaders();
-      return pipeGeminiSseAsV1Internal(response.body, res, { signal });
+      return pipeGeminiSseAsV1Internal(response.body, res, { signal, onChunk, rewritePayload });
     }
-    const answer = await response.json();
-    sendJson(res, response.status, answer?.error ? answer : wrapV1InternalResponse(answer));
+    const answer = await readJson(responseBody(response, onChunk));
+    sendJson(res, response.status, answer?.error ? answer : wrapV1InternalResponse(rewritePayload(answer)), headers);
   }
 
+  let inFlight = 0;
+  let draining;
   const server = createServer((req, res) => {
-    const disconnect = new AbortController();
-    res.once('close', () => { if (!res.writableFinished) disconnect.abort(); });
-    const timeout = AbortSignal.timeout(config.requestTimeoutMs);
-    const signal = AbortSignal.any([disconnect.signal, timeout]);
-    handle(req, res, signal).catch(() => {
+    if (draining) return fail(res, 503, 'Service is shutting down', 'UNAVAILABLE');
+    inFlight++;
+    const controller = new AbortController();
+    let timeout;
+    function onChunk() {
+      if (timeout) timeout.refresh();
+      else if (!controller.signal.aborted) timeout = setTimeout(() => controller.abort(), config.requestTimeoutMs);
+    }
+    res.once('close', () => {
+      clearTimeout(timeout);
+      if (!res.writableFinished) controller.abort();
+      if (--inFlight === 0 && draining) server.closeIdleConnections();
+    });
+    handle(req, res, { signal: controller.signal, onChunk, catalog, signatures, googleTransport }).catch(error => {
       if (res.destroyed || res.writableEnded) return;
       if (res.headersSent) return res.destroy();
-      if (timeout.aborted) return fail(res, 504, 'Upstream request timed out', 'DEADLINE_EXCEEDED');
+      if (controller.signal.aborted || error.code === 'TIMEOUT') {
+        return fail(res, 504, 'Upstream request timed out', 'DEADLINE_EXCEEDED');
+      }
       fail(res, 502, 'Upstream request failed', 'UNAVAILABLE');
     });
   });
@@ -221,6 +286,19 @@ export function createBridgeServer(options = {}) {
     return { ...address, url: `http://${host}:${address.port}` };
   }
 
+  // Coalesce concurrent starts or stops. An opposite operation waits for the
+  // previous bind or drain, including the interval before server.listening.
+  let pending;
+  function transition(operation) {
+    if (pending?.operation === operation) return pending.promise;
+    const result = pending ? pending.promise.then(operation, operation) : operation();
+    const promise = result.finally(() => {
+      if (pending?.promise === promise) pending = null;
+    });
+    pending = { operation, promise };
+    return promise;
+  }
+
   async function start() {
     if (!server.listening) {
       await listenLoopback(server, config.port, config.host);
@@ -228,23 +306,48 @@ export function createBridgeServer(options = {}) {
         await stop();
         throw new Error('The listening port must differ from upstream ports');
       }
+      if (pending?.operation === stop) return getAddress(); // Skip setup on early shutdown.
+      // The previous host can change both caches until it releases the port.
+      catalog = createCatalogManager({
+        magpieUrl: config.magpieUrl, modelPrefix: config.modelPrefix, cacheTtlMs: config.catalogCacheTtlMs,
+        timeoutMs: Math.min(5000, config.requestTimeoutMs), fetchImpl,
+        agentStateFile: config.agentStateFile, slotsFile: config.slotsFile,
+        allowGatewayFallback: options.allowGatewayFallback ?? true,
+      });
+      signatures = createSignatureStore({ filePath: config.signaturesFile, enabled: config.thoughtSignatureStore });
+      googleTransport = createGoogleTransport({
+        upstream: config.officialUrl, mode: config.googleTransport, binDir: config.binDir,
+        binaryPathOverride: config.goHelperPath, autoDownload: config.autoDownload, fetchImpl, env,
+        spawnImpl: options.spawnImpl,
+      });
     }
     return getAddress();
   }
 
-  async function stop() {
-    if (!server.listening) return;
-    const closed = once(server, 'close');
-    server.close();
-    server.closeAllConnections();
-    await closed;
+  function stop() {
+    if (!server.listening) return Promise.resolve();
+    catalog?.stopPersisting();
+    signatures?.stopPersisting();
+    const deadline = setTimeout(() => server.closeAllConnections(), config.drainTimeoutMs);
+    draining = once(server, 'close').finally(async () => {
+      clearTimeout(deadline);
+      await googleTransport?.close();
+    }).finally(() => { draining = null; });
+    server.close(); // Stop accepting connections while active responses finish.
+    return draining;
   }
 
-  return { server, config, catalog, start, stop, getAddress };
+  return {
+    server, config, get catalog() { return catalog; }, getAddress,
+    start: () => transition(start), stop: () => transition(stop),
+  };
 }
 
-// Only validated loopback authorities and numeric counters enter this document.
-function sendStatusPage(res, bridge, gateway, { cachedModelCount, routeCount }) {
+// Only loopback authorities, fixed labels and counters enter this document.
+function sendStatusPage(res, bridge, { agentState, shellMode, catalog, slotsCount, signaturesCount, googleTransport }) {
+  const transports = { go: 'Go 转发器', fetch: 'JavaScript fetch', 'fetch-fallback': 'JavaScript fetch（回退）' };
+  const modes = { agent: '已连接', disabled: '已停用', invalid: '配置无效', disconnected: '未连接', gateway: '独立网关模式' };
+  const gateway = new URL(agentState.gatewayUrl).host;
   res.writeHead(200, {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
@@ -270,9 +373,14 @@ dd{margin:0;text-align:right;overflow-wrap:anywhere}
 <dl>
   <dt>本机服务地址</dt><dd><code>${bridge}</code></dd>
   <dt>Magpie 网关</dt><dd><code>${gateway}</code></dd>
-  <dt>缓存模型数</dt><dd>${cachedModelCount}</dd>
-  <dt>模型路由数</dt><dd>${routeCount}</dd>
+  <dt>智能体连接状态</dt><dd>${modes[agentState.mode]}</dd>
+  <dt>环境配置模式</dt><dd><code>${shellMode}</code></dd>
+  <dt>Google 请求转发方式</dt><dd>${transports[googleTransport.activeTransport]}${googleTransport.downloading ? ' · 下载中' : ''}</dd>
+  <dt>缓存模型数</dt><dd>${catalog.cachedModelCount}</dd>
+  <dt>模型路由数</dt><dd>${catalog.routeCount}</dd>
+  <dt>已记录槽位数</dt><dd>${slotsCount}</dd>
+  <dt>工具签名缓存条目</dt><dd>${signaturesCount}</dd>
 </dl>
-<p>此页仅供查看。首次查询模型列表后，刷新页面即可查看缓存统计。</p>
+<p>此页仅供查看。更改共享模型或重新打开模型选择器后，刷新此页查看统计。</p>
 </main></body></html>`);
 }

@@ -2,7 +2,7 @@
 import { createServer } from 'node:http';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { DEFAULT_CONFIG } from '../src/config.mjs';
-import { createBridgeServer } from '../src/server.mjs';
+import { createBridgeServer, listenLoopback } from '../src/server.mjs';
 
 const usage = 'node ./scripts/live-smoke.mjs [--magpie-url http://127.0.0.1:3425] [--model <id>] [--skip-live-gen]';
 const host = '127.0.0.1';
@@ -75,12 +75,17 @@ async function smoke(bridge, options) {
     return readStream(await response.text());
   }
 
+  await scenario('Service identity', async () => {
+    const res = await fetch(`${bridge.getAddress().url}/healthz`, { redirect: 'error', signal: AbortSignal.timeout(2000) });
+    const body = await res.json();
+    check(res.status === 200 && body.ok === true && body.service === 'magpie-agy-byom', 'Unexpected health response');
+    return body.service;
+  });
+
   await scenario('Official pass-through', async () => {
     const session = await post('loadCodeAssist', { metadata: {} });
     check(session.currentTier?.id === 'smoke-tier', 'Unexpected session response');
-    const nativeReply = await post('generateContent', { model: nativeId, request: { contents: contents('test') } });
-    check(nativeReply.response?.modelVersion === 'official-smoke', 'Unexpected native generation response');
-    return 'Session and native generation reached mock official';
+    return 'Session reached mock official';
   });
 
   let route;
@@ -90,6 +95,11 @@ async function smoke(bridge, options) {
     for (const [id, row] of Object.entries(native.models)) {
       check(isDeepStrictEqual(picker.models?.[id], row), 'Native model or quota changed');
     }
+    // Only send the synthetic prompt once the bridge has learned Google's IDs.
+    // A real gateway may also publish a model named gemini-smoke-native.
+    check(!bridge.catalog.resolveModel(nativeId), 'Native model claimed by Magpie');
+    const nativeReply = await post('generateContent', { model: nativeId, request: { contents: contents('test') } });
+    check(nativeReply.response?.modelVersion === 'official-smoke', 'Unexpected native generation response');
     const routes = Object.keys(picker.models).filter(id => !Object.hasOwn(native.models, id))
       .map(id => bridge.catalog.resolveModel(id)).filter(Boolean);
     check(routes.length, 'No Magpie models merged. Check the local gateway');
@@ -155,10 +165,14 @@ async function main() {
   const magpieUrl = values['magpie-url'];
   check(new URL(magpieUrl).port !== '24180', 'Port 24180 is reserved for minhdevtry/agy-byom and excluded from smoke tests.');
   const official = createServer(mockOfficial);
-  await new Promise((resolve, reject) => official.once('error', reject).listen(0, host, resolve));
+  await listenLoopback(official, 0, host);
   try {
     const officialUrl = `http://${host}:${official.address().port}`;
-    const bridge = createBridgeServer({ host, port: 0, magpieUrl, officialUrl });
+    // Exercise only the requested gateway. Never load or modify the installed plugin's state.
+    const bridge = createBridgeServer({
+      host, port: 0, magpieUrl, officialUrl, allowGatewayFallback: true, googleTransport: 'fetch', autoDownload: false,
+      agentStateFile: null, slotsFile: null, signaturesFile: null,
+    });
     await bridge.start();
     try {
       await smoke(bridge, values);

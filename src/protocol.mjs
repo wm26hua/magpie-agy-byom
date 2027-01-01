@@ -8,28 +8,44 @@ const GEMINI_FIELDS = new Set([
 const SCHEMA_COUNTS = ['minItems', 'maxItems', 'minLength', 'maxLength', 'minProperties', 'maxProperties'];
 const HOP_HEADERS = [
   'host', 'connection', 'content-length', 'transfer-encoding', 'keep-alive', 'upgrade',
-  'proxy-connection', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer',
-  'accept-encoding', 'expect',
+  'proxy-connection', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'expect',
 ];
 
+function filteredHeaders(incoming) {
+  const headers = new Headers(incoming);
+  const connection = (headers.get('connection') ?? '').toLowerCase().split(',').map(name => name.trim());
+  for (const name of [...headers.keys()]) {
+    if (name.startsWith('x-bridge-') || HOP_HEADERS.includes(name) || connection.includes(name)) headers.delete(name);
+  }
+  return headers;
+}
+
 export function buildMagpieHeaders(incomingHeaders = {}) {
-  const headers = new Headers(incomingHeaders);
+  const headers = filteredHeaders(incomingHeaders);
   // Magpie pairs Antigravity gateway usage with local sessions by agent and an empty session ID.
   const allowed = Object.fromEntries([...headers].filter(([name]) => MAGPIE_HEADERS.has(name)));
   return { ...allowed, 'user-agent': 'antigravity/magpie-agy-byom' };
 }
 
-export function buildOfficialHeaders(incomingHeaders = {}) {
-  const headers = new Headers(incomingHeaders);
-  for (const name of (headers.get('connection') ?? '').split(',')) {
-    if (name.trim()) headers.delete(name.trim());
-  }
-  for (const name of HOP_HEADERS) headers.delete(name);
+export function buildOfficialHeaders(incomingHeaders = {}, { preserveEncoding = false } = {}) {
+  const headers = filteredHeaders(incomingHeaders);
+  if (!preserveEncoding) headers.delete('accept-encoding');
   return Object.fromEntries(headers);
 }
 
-export function buildMagpieGeneratePath(magpieModelId, effort, action) {
-  const segments = magpieModelId.replace(/^models\//, '').split('/');
+export function filterUpstreamResponseHeaders(incomingHeaders = {}, { preserveEncoding = false } = {}) {
+  const headers = filteredHeaders(incomingHeaders);
+  headers.delete('accept-encoding');
+  // Only a raw relay still carries the encoded bytes. Fetch decodes them for us.
+  if (!preserveEncoding) headers.delete('content-encoding');
+  const result = Object.fromEntries(headers);
+  const cookies = headers.getSetCookie();
+  if (cookies.length) result['set-cookie'] = cookies;
+  return result;
+}
+
+export function buildMagpieGeneratePath(magpieModelId, effort, action, { literal = false } = {}) {
+  const segments = (literal ? magpieModelId : magpieModelId.replace(/^models\//, '')).split('/');
   if (segments.some(part => !part || part === '.' || part === '..' || /[\\\x00-\x1f?#]/.test(part)) ||
       !/^[a-z][a-z0-9_]*$/i.test(action) || (effort && !/^[a-z]+$/i.test(effort))) {
     throw new TypeError('Invalid Gemini model, effort or action');
@@ -70,14 +86,18 @@ function splitToolResponses(turn) {
 }
 
 export function unwrapV1InternalRequest(envelope, { effort } = {}) {
-  const request = Object.hasOwn(envelope, 'request') ? envelope.request : envelope;
+  const outer = Object.hasOwn(envelope, 'request') ? envelope.request : envelope;
+  const request = outer && Object.hasOwn(outer, 'generateContentRequest') ? outer.generateContentRequest : outer;
   if (!request || typeof request !== 'object' || Array.isArray(request)) throw new TypeError('Invalid Gemini request');
   const body = structuredClone(Object.fromEntries(Object.entries(request).filter(([key]) => GEMINI_FIELDS.has(key))));
   if (Array.isArray(body.contents)) body.contents = body.contents.flatMap(splitToolResponses);
   if (Array.isArray(body.tools)) {
     for (const tool of body.tools) {
       if (!Array.isArray(tool?.functionDeclarations)) continue;
-      for (const declaration of tool.functionDeclarations) normalizeSchema(declaration?.parameters);
+      for (const declaration of tool.functionDeclarations) {
+        normalizeSchema(declaration?.parameters);
+        normalizeSchema(declaration?.parametersJsonSchema);
+      }
     }
   }
   const thinking = body.generationConfig?.thinkingConfig;
@@ -117,37 +137,39 @@ export function parseDirectGeminiPath(pathname) {
   return { apiVersion, rawModel: part.slice(0, colon), action };
 }
 
-function translateEvent(event) {
+function translateEvent(event, rewritePayload) {
   const data = event.split(/\r?\n/)
     .filter(line => line.startsWith('data:'))
     .map(line => line.slice(5).replace(/^ /, ''))
     .join('\n').trim();
   if (!data || data === '[DONE]') return '';
   const part = JSON.parse(data);
-  return `data: ${JSON.stringify(part?.error ? part : wrapV1InternalResponse(part))}\n\n`;
+  const payload = part?.error ? part : wrapV1InternalResponse(rewritePayload ? rewritePayload(part) : part);
+  return `data: ${JSON.stringify(payload)}\n\n`;
 }
 
-async function* translateEvents(chunks) {
+async function* translateEvents(chunks, rewritePayload, onChunk) {
   const decoder = new TextDecoder();
   let pending = '';
   for await (const chunk of chunks) {
+    onChunk?.();
     pending += decoder.decode(chunk, { stream: true });
     const events = pending.split(/\r?\n\r?\n/);
     pending = events.pop();
     for (const event of events) {
-      const frame = translateEvent(event);
+      const frame = translateEvent(event, rewritePayload);
       if (frame) yield frame;
     }
   }
-  const last = translateEvent(pending + decoder.decode());
+  const last = translateEvent(pending + decoder.decode(), rewritePayload);
   if (last) yield last;
 }
 
-export async function pipeGeminiSseAsV1Internal(readableStream, nodeRes, { signal } = {}) {
+export async function pipeGeminiSseAsV1Internal(readableStream, nodeRes, { signal, rewritePayload, onChunk } = {}) {
   const input = readableStream.getReader ? Readable.fromWeb(readableStream) : readableStream;
   try {
     // Pipeline propagates backpressure and cancels the upstream reader on disconnect.
-    await pipeline(input, translateEvents, nodeRes, { signal });
+    await pipeline(input, chunks => translateEvents(chunks, rewritePayload, onChunk), nodeRes, { signal });
   } catch (error) {
     if (!signal?.aborted) throw error;
   }

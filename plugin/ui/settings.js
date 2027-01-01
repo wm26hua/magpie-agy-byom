@@ -1,6 +1,9 @@
 const byId = id => document.getElementById(id)
 const numbers = [...document.querySelectorAll('input[type="number"]')]
-const hook = byId('autoConfigureShellHook')
+const mode = byId('shellMode')
+const modes = ['app', 'all', 'off']
+const transport = byId('googleTransport')
+const signatures = byId('thoughtSignatureStore')
 const translations = new Map([...document.querySelectorAll('[data-en]')].map(node =>
   [node, { zh: node.textContent, en: node.dataset.en }]))
 let language = 'zh'
@@ -33,11 +36,23 @@ function fill(options) {
     const value = options?.[input.id]
     input.value = valid(input, value) ? value : input.defaultValue
   }
-  hook.checked = options?.autoConfigureShellHook !== false
+  mode.value = modes.includes(options?.shellMode) ? options.shellMode : options?.autoConfigureShellHook === false ? 'off' : 'app'
+  transport.value = options?.googleTransport === 'fetch' ? 'fetch' : 'auto'
+  signatures.checked = options?.thoughtSignatureStore !== false
 }
 
 async function save() {
-  const values = { autoConfigureShellHook: hook.checked }
+  if (!modes.includes(mode.value)) {
+    notify('请选择有效的环境配置模式。', 'Select a valid environment mode.', true)
+    mode.focus()
+    return
+  }
+  if (!['auto', 'fetch'].includes(transport.value)) {
+    notify('请选择有效的 Google 请求转发方式。', 'Select a valid Google transport.', true)
+    transport.focus()
+    return
+  }
+  const values = { shellMode: mode.value, googleTransport: transport.value, thoughtSignatureStore: signatures.checked }
   for (const input of numbers) {
     const value = input.valueAsNumber
     if (!valid(input, value)) {
@@ -53,9 +68,10 @@ async function save() {
   }
   byId('fields').disabled = true
   try {
-    const previous = await magpie.options.get()
-    await magpie.options.set({ ...previous, ...values })
-    notify('已保存。Magpie 重新加载插件后，请完全退出并重新打开 Antigravity。', 'Saved. After Magpie reloads the plugin, fully quit and reopen Antigravity.')
+    const next = { ...await magpie.options.get(), ...values }
+    delete next.autoConfigureShellHook
+    await magpie.options.set(next)
+    notify('已保存。Magpie 重新加载插件后，请重启 Antigravity。使用 agy 时请新开终端。', 'Saved. Restart Antigravity after Magpie reloads the plugin. Open a new terminal for agy.')
   } catch {
     notify('无法保存设置，请重试。', 'Could not save settings. Please try again.', true)
   } finally {

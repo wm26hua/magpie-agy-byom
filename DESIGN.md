@@ -6,172 +6,154 @@
 
 ## 整体架构
 
-- **Settings → Plugins → magpie-agy-byom** 控制本机 HTTP 服务和启动环境。启用插件后，服务在 Magpie 的 Bun 宿主中运行。
-- **Agents → magpie-agy-byom** 控制模型同步。连接智能体后，Magpie 将共享模型合并到 Antigravity 设置中。
-
-原生 Gemini 模型继续使用 Google 服务，子智能体和 `/swarm` 仍由 Antigravity 调度。
+插件采用原生模型列表集成（Pure Native）。Magpie 的智能体负责同步可用模型，宿主内的 HTTP 服务在 Cloud Code 响应中合并模型。Antigravity 应用和 `agy` 通过同一个 `CLOUD_CODE_URL` 访问本机服务，保留 Google 登录、原生模型与配额。子智能体和 `/swarm` 仍由 Antigravity 调度。宿主使用原生 ES 模块，无第三方 npm 依赖。Google 方向可选用一个只依赖 Go 标准库的子进程。
 
 ```mermaid
 flowchart LR
-    P["Magpie 插件设置"] -->|"保存选项"| H["Magpie 的 Bun 宿主"]
-    H -->|"进程内启动"| B["magpie-agy-byom 127.0.0.1:3426"]
-    H -->|"Linux 和 macOS"| L["登录脚本"]
-    H -->|"Windows"| W["当前用户环境变量"]
-    L -->|"启动时先检查服务状态"| A["Antigravity"]
-    W -->|"启动时继承"| A
-    S["Magpie 智能体管理"] -->|"合并或恢复共享模型"| C["Antigravity 设置"]
-    C -->|"自定义模型地址"| A
-    A -->|"Cloud Code 或 Gemini API"| B
-    B -->|"原生请求"| G["Google Cloud Code"]
-    B -->|"Magpie 模型请求"| M["本机 Magpie 网关，默认端口 3425"]
+    S["Magpie 智能体"] -->|"同步勾选的模型"| C["私有 agent-state.json"]
+    C -->|"授权模型和网关地址"| B["Bun 宿主中的本机服务 127.0.0.1:3426"]
+    P["插件设置"] -->|"启动和重载"| B
+    P -->|"按 shellMode 配置 CLOUD_CODE_URL"| A["Antigravity 应用或 agy"]
+    A -->|"Cloud Code 请求"| B
+    B -->|"账号、原生模型及目录"| T["Go 转发器或 JavaScript fetch"]
+    T --> G["Google Cloud Code"]
+    B -->|"JavaScript fetch"| M["本机 Magpie 网关，默认端口 3425"]
 ```
 
 ## Magpie 插件与宿主生命周期
 
-Magpie 的[网关路由](https://github.com/yetone/magpie/blob/v0.1.6571/internal/gateway/gateway.go#L1565-L1577)支持 Gemini API。插件在 `127.0.0.1:3426` 上接收 Antigravity 发来的 `/v1internal:*` 请求、Gemini API 请求和只读诊断请求。[插件清单](./package.json)声明 `main` 模块、一个原生 `agent`、一个设置面板和四个选项。
+[插件清单](./package.json)声明主模块、智能体、设置面板和六项选项。[主模块](./plugin/host.js)只导出一个默认函数，按 [Magpie 的宿主约定](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.js#L1861-L1875)启动后返回空钩子对象。[宿主运行时](./src/host-runtime.mjs)按进程复用启动 Promise，成功绑定端口后再同步启动环境。配置环境失败时只输出固定警告，服务继续运行。
 
-### 启动、重载与退出
+[设置面板](./plugin/ui/settings.html)通过 [Magpie 页面接口](./plugin/ui/settings.js)保存网关端口、响应与流空闲超时、目录缓存时间、`shellMode`、`googleTransport` 及 `thoughtSignatureStore`，也可复制状态页地址。面板以中文为默认语言，支持英文，遵守[宿主沙箱限制](https://github.com/yetone/magpie/blob/v0.1.6571/internal/gui/pluginpage.go#L247-L273)。[选项解析器](./src/config.mjs)在合并默认值前解析旧配置。显式模式优先，旧版 `autoConfigureShellHook: false` 对应 `off`。插件选项无法改变监听地址、状态目录或接收 Google 凭据的服务器。
 
-1. Magpie [加载主模块](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.js#L1861-L1875)时，向每个导出函数传入宿主输入和已保存选项。[入口模块](./plugin/host.js)只导出一个默认函数，启动后返回空的钩子对象。[宿主运行时](./src/host-runtime.mjs)在同一进程内复用启动 Promise，确保[本机服务](./src/server.mjs)只启动一次。
-2. [选项解析器](./src/config.mjs)只接受本机网关端口、请求超时、模型列表缓存时间和布尔值 `autoConfigureShellHook`。前三项均限制取值范围。设置面板不能更改监听地址或接收 Google 凭据的 Cloud Code 目标。
-3. 设置变更时，Magpie 会[等待正在处理的调用结束再关闭当前宿主](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.go#L1012-L1080)。若新宿主先启动并遇到 `EADDRINUSE`，首次尝试后就把控制权交回 Magpie，通过 `unref()` 定时器重试。间隔从 25 毫秒开始逐次翻倍，最多 1 秒，重试窗口覆盖宿主最长 10 分钟的等待期。插件不会终止占用端口的进程。
-4. 只有成功绑定端口的宿主才会应用环境设置。配置环境失败时，宿主仅输出固定警告，本机服务继续运行。标准输入结束或关闭，或收到 `SIGINT`、`SIGTERM` 时，宿主取消重试，恢复其管理的 Windows 环境变量并关闭监听。此时正在传输的流式响应可能中断。
+- **重载**　[Magpie 可能等待旧宿主完成调用](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.go#L1012-L1080)。新宿主遇到 `EADDRINUSE` 后立即交还控制权，后台重试从 25 毫秒起逐次翻倍，上限 1 秒，覆盖约 10 分钟的交接期。新宿主在端口绑定成功后才读取槽位和签名。旧宿主释放端口前停止写入两类缓存，避免迟到的响应覆盖新记录。
+- **退出**　标准输入结束、关闭或收到 `SIGINT`、`SIGTERM` 时取消重试。绑定成功的 Windows 宿主先同步恢复自己管理的环境，再释放端口。`stop()` 停止接收新连接，等待已有请求结束，超过 `drainTimeoutMs` 后强制关闭剩余连接。默认 15 秒，可通过 `MAGPIE_AGY_BYOM_DRAIN_TIMEOUT_MS` 设置为 500 至 60,000 毫秒。请求处理结束或达到时限后，再关闭 Go 子进程并等待它退出。外部强制结束进程会中断等待。
 
-### 设置面板
+## 智能体连接与模型授权
 
-[设置页](./plugin/ui/settings.html)加载 [Magpie 页面接口脚本](https://github.com/yetone/magpie/blob/v0.1.6571/internal/gui/pagebridge.js#L1-L62)和[延迟执行的面板脚本](./plugin/ui/settings.js)。Magpie 的[沙箱](https://github.com/yetone/magpie/blob/v0.1.6571/internal/gui/pluginpage.go#L247-L273)禁止网络请求和表单提交。面板只读写本插件的选项，在用户点击保存时校验并写入，通过 `magpie.copy` 复制状态页地址。初始内容和未识别的语言均使用简体中文，Magpie 明确指定英语时切换为英文。
+[插件智能体](./plugin/agent.js)由 Magpie 内嵌的 JavaScript 引擎执行，使用独立的 `~/.config/magpie-agy-byom/agent-state.json`。`connect({ gateway, models })` 只返回连接标记、可选网关地址及勾选模型的元数据。即使列表为空，也会保留 `enabled: true`，以便 Magpie [继续同步](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/sync.go#L51-L108)和[断开时恢复原有状态](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/plugged.go#L318-L345)。不读写 Antigravity 的 `settings.json`，无需注册自定义模型地址。
 
-## 智能体连接与模型同步
+```json
+{
+  "enabled": true,
+  "gatewayUrl": "http://127.0.0.1:3425",
+  "models": [
+    { "id": "provider/demo", "name": "Demo", "context": 16384, "output": 65536, "images": true, "efforts": ["low", "high"] }
+  ]
+}
+```
 
-[插件智能体](./plugin/agent.js)的 ID 和名称均为 `magpie-agy-byom`，与 [Magpie 内置的 Antigravity 智能体](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/antigravity.go#L117-L130)使用不同的配置文件。连接该智能体后，Magpie 开始管理 `~/.gemini/antigravity/settings.json` 中对应的键。Windows 下的 `~` 由 Magpie 展开为用户主目录 `%USERPROFILE%`。
+[模型目录](./src/catalog.mjs)按文件时间、大小和标识检查状态变更，智能体授权不受网关缓存有效期限制。选择器、Cloud Code 三种模型操作和 Gemini 直连路由共用这份目录。
 
-Magpie 会[合并短时间内的模型列表变更并刷新已连接的智能体](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/sync.go#L51-L108)。`connect()` 接收共享模型列表，为 `customModelsConfig.customModels` 生成逐项合并的数据。
-
-| 字段 | 生成规则 |
+| 状态 | 模型来源 |
 | --- | --- |
-| 合并键 | 使用 `magpie-agy-byom/<id>`，保留原始 ID 中的分组路径和点号 |
-| `label` | 优先使用用户在 Magpie 中设置的名称，末尾加上 ` (Magpie)` |
-| `modelName` | 使用 `gemini-api://http://127.0.0.1:3426/models/<id>`，仅对 ID 的各路径段做 URL 编码。智能体调用不能读取宿主选项，因此本机服务的端口固定 |
+| 已连接 | 只允许 `models` 中通过校验的模型，空数组表示零个 |
+| 已禁用、格式无效或不可读 | 零个 Magpie 模型，保留原生 Google 路由 |
+| 文件缺失，插件宿主 | 零个 Magpie 模型，等待连接。宿主固定使用 `allowGatewayFallback: false` |
+| 文件缺失，独立运行 | 查询网关 `/v1/models`，失败再尝试 `/v1beta/models`。并发刷新复用请求，默认缓存 15 秒 |
 
-Magpie 会[按键展开合并映射](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/plugged.go#L353-L380)，同时[拒绝完全为空的结果](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/plugged.go#L593-L600)。因此 `connect()` 始终返回顶层标记 `magpieAgyByomConnected: true`。即使共享列表变空，Magpie 仍可清除最后一项并保留连接，后续再添加模型也能继续同步。断开连接时，Magpie 会[恢复原有键值](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/plugged.go#L318-L345)，包括该标记。无关设置不受影响，手动修改的托管键可能被覆盖。
+智能体的 `gatewayUrl` 仅接受 `http://127.0.0.1`、`http://localhost` 或 `http://[::1]` 及可选端口，未指定时使用配置中的网关。[本机服务](./src/server.mjs)在发送前再次检查路由和实际端口，拒绝本机监听端口及回环 Cloud Code 端口，包含不同主机名表示的同一端口。不会跟随上游重定向。
 
 ## 请求路由与安全边界
 
-本机服务要求唯一的 `Host` 与实际监听地址、`127.0.0.1` 或 `localhost` 及对应端口精确匹配。如果提供 `Origin`，它必须唯一且等于 `http://<Host>`。服务不提供控制接口或跨域访问。回环地址只限制访问范围，不验证本机客户端身份。其他本机进程也可能发起请求消耗配额，或占用端口冒充健康的服务。
+服务要求唯一的 `Host` 与实际监听地址、`127.0.0.1` 或 `localhost` 及端口精确匹配。提供 `Origin` 时必须唯一，且等于 `http://<Host>`。POST 同时检查 `Sec-Fetch-Site` 和 `Sec-Fetch-Mode`，拒绝跨站浏览器请求，兼容 Node 的 `fetch` 单独发送的 `Sec-Fetch-Mode: cors`。本机服务不提供控制接口，也不验证本机程序的身份。
 
-| 入口 | 处理方式 |
+| 入口 | 行为 |
 | --- | --- |
-| `GET /` | 简体中文只读状态页，仅显示本机地址和汇总计数。禁用缓存和脚本，不回显请求参数 |
-| `GET /healthz` | 返回 HTTP 200 与 `{ "ok": true }`，仅证明本机服务可响应 |
-| `GET /status` | 返回监听地址、端口、运行状态和模型列表统计 |
-| `POST /v1internal:fetchAvailableModels` | 先向 Google 请求原生模型列表。成功后合并 Magpie 模型，Google 返回的错误原样保留 |
-| `POST /v1internal:generateContent`、`streamGenerateContent`、`countTokens` | 原生模型优先。命中 Magpie 路由时转换为 Gemini API 请求，`countTokens` 响应直接返回。明确属于 Magpie 但无法解析的标识在本机返回 HTTP 400。其余请求保留原请求体并转发到 Google |
-| 其他 `/v1internal:*` 和 `/v1internal/…` | 转发到 Google，包括会话、账号及实验配置请求 |
-| `GET /v1beta/models`、`POST /v1beta/models/<id>:<action>` | 直接走 Magpie 的 Gemini API，兼容 `/v1/models` 和 `/models` 入口。JSON 和 SSE 响应无需包裹 |
+| `GET /` | 无脚本、禁用缓存的中文只读页，显示本机地址、智能体连接状态、环境模式、Google 请求转发方式与计数 |
+| `GET /healthz` | HTTP 200 和 `{"ok":true,"service":"magpie-agy-byom"}`，检查服务身份，不探测上游 |
+| `GET /status` | 返回 `ok`、`host`、`port`、`listening`、`shellMode`、`agentState`、`googleTransport`、`slotsCount`、`signaturesCount`、`catalog` |
+| `POST /v1internal:fetchAvailableModels` | 先请求 Google 原生目录，成功后追加授权模型。Google 错误直接返回，网关列表不可用时保留原生目录 |
+| `POST /v1internal:generateContent`、`streamGenerateContent`、`countTokens` | 按模型分流。Google 收到原始请求体，Magpie 收到解包后的 Gemini 请求。计数结果直接返回 |
+| 其他 `/v1internal:*` 和 `/v1internal/…` | 转发到 Google，包括账号和实验配置请求 |
+| `GET /models`、`/v1beta/models`、`/v1/models` | 根据授权目录生成列表，前两者返回 Gemini `models`，`/v1/models` 返回 `data`。无授权模型时返回空列表 |
+| 上述路径下的 `POST /<id>:<action>` | 授权后转发给网关，保留原始 Gemini 请求和响应格式，未知或未授权模型在本机返回 400 |
 
-**Google 方向**默认使用 `https://daily-cloudcode-pa.googleapis.com`。开发者命令行也允许指定受支持的 Google Cloud Code HTTPS 地址或回环测试服务。该方向会保留 Google 认证信息，因此本机模拟测试只能使用虚构数据。本机服务拒绝代理到自身，也不允许两个回环上游共用同一端口，即使主机名不同。服务不会跟随上游重定向。
+Google 方向默认使用 `https://daily-cloudcode-pa.googleapis.com`，保留 Google 认证信息和独立的 `Set-Cookie` 响应头。开发者测试可指定回环服务，需使用虚构凭据。两个方向都移除请求与响应的 `x-bridge-*` 和逐跳头。转发到 Magpie 只复制 `content-type`、`accept`，查询参数只保留 `alt=sse`。Google 令牌、Cookie、API 密钥和会话头不会转发给网关。
 
-**Magpie 方向**仅从原请求中复制 `content-type` 和 `accept`，查询参数只保留 `alt=sse`。授权头、Cookie、API 密钥、会话标识头和 Google 专用请求头不会随请求转发。用户提交的提示词、附件和工具调用数据会发送给所选的模型服务商。
+按 [Magpie 的用量匹配规则](https://github.com/yetone/magpie/blob/v0.1.6571/internal/usage/request_page.go#L2532-L2687)，模型调用使用 `User-Agent: antigravity/magpie-agy-byom`，不添加 `x-magpie-session`。本机插件不执行工具，也不改写用量记录。
 
-两种入口转发到网关时均使用 `User-Agent: antigravity/magpie-agy-byom`，让 Magpie 将请求归到 Antigravity。Magpie v0.1.6571 [匹配网关和本地会话记录](https://github.com/yetone/magpie/blob/v0.1.6571/internal/usage/request_page.go#L2532-L2687)时要求网关会话标识为空。只有用量、成败状态和时间窗口都符合且双方唯一对应，才会隐藏本地行。插件不会改写历史记录。
+## Google 上游转发
+
+[转发模块](./src/google-transport.mjs)在服务绑定成功后初始化，启动过程不等待下载。`googleTransport: auto` 优先使用本机 Go 程序，缺失、下载中或不可用时使用 JavaScript `fetch()`。`fetch` 模式禁用下载和子进程。Magpie 路由始终使用 JavaScript。`/status` 中的 `googleTransport` 提供 `configuredMode`、`activeTransport`（`go`、`fetch` 或 `fetch-fallback`）、`platformTarget`、`binaryReady`、`downloading`、`fallbackReason`，不显示本机文件路径。
+
+**转发与取消**　[Go 程序](./native-src/main.go)的实现源码小于 10 KB，仅用标准库，不监听端口。子进程通过标准输入输出交换逐行 JSON，按请求 ID 并发传输。请求体最多 64 MiB，响应按不超过 32 KiB 的块传输，每个请求初始允许四块，消费后再补充额度。断开连接会取消对应请求。进程异常退出后不会重放已发送的请求。60 秒内连续三次异常后，本实例保持 `fetch()` 回退。
+
+**HTTP 语义**　Go 使用系统信任根，最低 TLS 1.2，ALPN 仅声明 `http/1.1`，支持 `HTTPS_PROXY` 和 `NO_PROXY`。不自动添加压缩协商头或跟随重定向。原生响应保留压缩字节和 `Content-Encoding`。只在合并模型列表时解码 gzip 或 deflate 并移除旧的编码与长度。Google 错误、无法解码或没有新增模型的列表沿用原响应。`fetch()` 通常已解压响应，服务不会再次解压。
+
+**下载与构建**　优先查找 `MAGPIE_AGY_BYOM_GO_HELPER` 指定的可信本机程序，再查找 `~/.config/magpie-agy-byom/bin/` 中对应版本的文件。缺少程序时，默认从本项目 GitHub Release 读取 `checksums.txt` 和当前平台的单个压缩包，核对 SHA-256 和唯一文件名后原子安装。校验值来自同一 Release，用于检查完整性，信任仍取决于发布来源。`MAGPIE_AGY_BYOM_NO_DOWNLOAD=1` 可禁用下载并继续使用已有程序。仓库不提交编译产物，用 Node.js 22+、Go 1.22+ 运行 `npm run build:transport` 可[自行构建](./scripts/build-transport.mjs)。
+
+插件属于第三方集成，转发 Google 凭据及访问内部接口可能受服务条款和组织政策限制。切换传输方式无法保证账号安全或持续兼容。
 
 ## 模型列表合并与槽位分配
 
-[模型发现模块](./src/catalog.mjs)优先查询 Magpie 的 `/v1/models`，失败时尝试 `/v1beta/models`。并发刷新共用一个请求，缓存默认有效期为 15 秒。若 Magpie 列表获取失败，仍返回 Google 的原生列表。
+目录保留原生模型、配额、默认选择及排序。新增条目追加到推荐组或第一个排序的首组，`quotaInfo.remainingFraction` 固定为 `1`，只供界面兼容。显式上下文小于 16,000 的模型会被过滤。缺省上下文和输出分别为 200,000 和 32,768 个 token。`maxOutputTokens` 限制在 1,024 到上下文一半之间，上例会显示 8,192。
 
-合并时保留 Google 原有模型、配额、默认选择及排序。原生模型的键、别名和分组优先，新增条目追加到推荐组或第一个可用排序的首组。Magpie 条目的 `quotaInfo.remainingFraction` 固定为 `1`，仅供界面兼容，不能用来判断服务商的真实剩余额度。
-
-以模型 `provider/demo` 的 `high` 推理级别为例，各标识在请求链路中的作用如下。
-
-| 用途 | 示例 |
+| 用途 | `provider/demo` 的 `high` 变体示例 |
 | --- | --- |
-| 模型选择器中的键 | `magpie/provider/demo-high` |
+| 选择器键 | `magpie/provider/demo-high` |
 | 模型地址 | `gemini-api://provider/demo@high` |
-| 未占用的占位符 | `MODEL_PLACEHOLDER_M334` |
-| 网关生成请求 | `/v1beta/models/provider/demo:high:generateContent` |
+| 持久槽位 | `MODEL_PLACEHOLDER_M334`，具体编号取决于绑定和原生占用 |
+| 网关路径 | `/v1beta/models/provider/demo:high:generateContent` |
 
-- 收到原生模型列表后，分配器才会从 `MODEL_PLACEHOLDER_M*` 的 M334–M399、M738–M1650 两段范围内分配空闲槽位。同一次服务运行期间，分配过的槽位只复用于原模型和推理级别。Google 后续占用同名标识时仍以原生模型为准。槽位耗尽后，剩余变体不再加入选择器。
-- 带 `modelPrefix`（默认 `magpie/`）的标识和本次运行已分配的槽位，在缓存过期后会重新查询 Magpie。若模型已移除或列表获取失败，本机返回 `400 INVALID_ARGUMENT`，不会把请求发给 Google。未分配的槽位和无法匹配的普通短名称仍走 Google。
-- 默认推理级别优先采用网关声明且受支持的值，其次选择 `high`，最后回退到首个支持的级别。`xhigh`、`max` 和 `ultra` 在选择器里均映射到级别 4，实际路由仍用后缀区分。短名称冲突时，模型地址改用唯一的选择器键。
+- 默认推理级别优先采用声明且受支持的值，其次为 `high`，最后取首个支持的级别。`xhigh`、`max` 和 `ultra` 均显示为级别 4，路由仍按后缀区分。短名称与原生模型冲突时，选择器和直连列表改用唯一选择器键。网关声明的 `:high`、`@high` 等字面 ID 优先于推理级别别名。
+- 读取原生目录后才分配新槽位。按模型 ID 和推理级别的哈希探测 M334–M399、M738–M1650，避开 Google 的标识。`slots.json` 持久记录绑定、最后出现时间和停用标记。槽位耗尽时只回收最久未使用的非活跃项，没有可回收项时不再添加变体。
+- 已知的 Google 原生标识优先。其他 `magpie/`、`gemini-api://` 和曾分配的槽位在缓存过期时重新检查。模型移除、无权访问或目录不可用时返回本机 `400 INVALID_ARGUMENT`，重启后仍能识别保留的旧槽位。未分配的占位符或无法匹配的普通短名称仍走 Google。
 
-## 生成请求与流式响应
+## 生成、流式响应与签名
 
-[协议转换模块](./src/protocol.mjs)从 Cloud Code 请求中只取 `contents`、`systemInstruction`、`tools`、`toolConfig`、`safetySettings`、`generationConfig` 和 `cachedContent`，过滤 `sessionId`、`labels` 等元数据。工具参数中以字符串表示的条目数、长度和属性数限制会转成安全的非负整数。`model` 消息中的 `functionResponse` 按原顺序拆到 `user` 消息，保留思考标记和签名。显式推理预算（包括零）优先于路由默认值。插件只传递工具调用数据，不执行工具。
+[协议模块](./src/protocol.mjs)支持顶层、`request` 和嵌套的 `generateContentRequest`。Cloud Code 到 Gemini 只保留 `contents`、`systemInstruction`、`tools`、`toolConfig`、`safetySettings`、`generationConfig`、`cachedContent`。工具声明中长度、条目和属性数的非负整数字符串会转成数字，示例和默认值保持原样。`model` 消息中连续的 `functionResponse` 按原顺序拆到 `user` 消息。显式推理级别和预算（包括零）优先于路由默认值。
 
-- **普通生成**将成功的 Gemini JSON 放入一层 `response`，Google 格式的错误保留在顶层。
-- **流式生成**按完整的服务器发送事件（SSE）逐条封装并立即转发。解析器支持跨分片的 UTF-8 字符、多行 `data:`、LF 和 CRLF 换行。错误事件保留顶层 `error`，忽略 `[DONE]`，结束时也不追加该标记。管道处理背压，客户端断开时取消上游读取。
-- **直接调用 Gemini API** 的请求沿用原始 JSON 或 SSE 格式，不做上述 Cloud Code 封装。
+- 普通生成把 Gemini JSON 放入 `response`。流式生成按完整 SSE 事件即时封装，支持跨分片 UTF-8、多行 `data:` 及 CRLF，忽略 `[DONE]`。错误保留顶层 `error`。
+- `requestTimeoutMs` 限制等待响应头和后续每个数据块的时间，默认 120 秒。原生流、直连 Gemini 流和转换后的 SSE 都在收到数据时重置计时。响应开始前超时返回 504，已开始的流超时则中止传输。管道处理背压，客户端断开时取消上游读取。
+- `thoughtSignatureStore` 默认开启。[签名缓存](./src/signatures.mjs)将 Cloud Code 生成响应中 `functionCall` 的真实 `thoughtSignature` 换成占位符，文本部分的签名原样保留。匹配键是会话 ID、基础模型、工具名、规范化参数及可选调用 ID 的 SHA-256 摘要。相同模型的不同推理级别可共用签名。缺少会话、更换模型、冲突或过期时移除占位符，禁止借用其他调用的签名。
+- `signatures.json` 最多保留 5,000 条匹配记录，有效期 30 天。一个带 ID 的调用可以产生两个键，便于客户端省略 ID 时查找。关闭功能后停止读写缓存，原文件保留。签名和槽位缓存使用 `0600` 临时文件和原子替换，拒绝符号链接与特殊文件。无法持久化时继续使用内存。
 
 ## 环境配置与恢复
 
-[环境管理模块](./src/ops.mjs)在所有平台上使用同一个 `autoConfigureShellHook` 开关，默认开启。切换开关只影响启动环境。Antigravity 的模型设置由 Magpie 通过[插件智能体](./plugin/agent.js)统一管理。
-
-插件在 `~/.config/magpie-agy-byom/` 下保存自己的配置和恢复记录，不会删改 [minhdevtry/agy-byom](https://github.com/minhdevtry/agy-byom) 原有的脚本和备份。由于两者都会设置 `CLOUD_CODE_URL`、`GOOGLE_GEMINI_BASE_URL` 与 `GEMINI_API_KEY`，**不能同时启用**；切换前请先停止并停用原来的 `agy-byom`。
-
-独立的 AICode 请求不经本机服务。为避免请求继续发往 `agy-byom`，插件仅在 `AICODE_ENDPOINT_URL` 完全等于 `http://127.0.0.1:24180` 时清除它。其他自定义地址保持不变。
+[环境管理模块](./src/ops.mjs)将配置、恢复记录和备份保存在 `~/.config/magpie-agy-byom/`，仅设置 `CLOUD_CODE_URL`。旧版 `GOOGLE_GEMINI_BASE_URL` 和占位 `GEMINI_API_KEY` 不再注入。独立的 AICode 请求不经过本机服务。插件只清理恰好等于 `http://127.0.0.1:24180` 的旧 `AICODE_ENDPOINT_URL`，不会修改其他工具的脚本或备份。
 
 ### Linux 与 macOS
 
-插件在登录配置文件末尾加入一段代码，加载私有状态目录下的 POSIX 脚本 `env.sh`。代码块以 `# >>> magpie-agy-byom >>>` 开始，以 `# <<< magpie-agy-byom <<<` 结束。首次配置时会将已有登录文件备份到 `backups/` 下带时间戳的目录，目录权限为 `0700`，快照权限为 `0600`。重复加载复用已有备份。更换登录 Shell 时，插件会把代码块移至相应的配置文件。写入前会拒绝符号链接和特殊文件，并在替换文件前检查并发修改。
-
-| 登录 Shell | 选用的配置文件 |
+| 模式 | 生效范围 |
 | --- | --- |
-| zsh | `~/.zlogin` |
-| bash | 优先使用已有的 `~/.bash_profile`，否则使用 `~/.profile` |
-| 未设置 `SHELL` | 优先使用已有的 `~/.zlogin`，否则使用 `~/.profile` |
-| 其他 POSIX Shell | `~/.profile` |
+| `app` | 登录配置加载 `env.sh`，仅当 `ANTIGRAVITY_RESOLVING_ENVIRONMENT=1` 时生效 |
+| `all` | 取消上述限制，同时管理 zsh 的 `~/.zshrc` 或 bash 的 `~/.bashrc`，让新终端中的 `agy` 继承变量 |
+| `off` | 先移除 `enabled` 标记，再移除托管代码块并保留备份 |
 
-只有同时满足以下条件时，脚本才会将 `CLOUD_CODE_URL` 和 `GOOGLE_GEMINI_BASE_URL` 设为 `http://127.0.0.1:3426`，并在 `GEMINI_API_KEY` 为空时补充本机占位值 `magpie-agy-byom-local`（不覆盖已有密钥，转发给 Magpie 前自动剥离）。
+zsh 登录时读取 `~/.zlogin`。bash 按 `~/.bash_profile`、`~/.bash_login`、`~/.profile` 的顺序选择已有文件，前两者均不存在时使用 `~/.profile`。未设置 `SHELL` 时优先使用已有的 `~/.zlogin`，其他情况使用 `~/.profile`。两种启用模式都要求私有目录存在 `enabled` 标记，且 `curl` 在 0.5 秒内从 `/healthz` 收到 HTTP 200 和本服务名称。条件不满足时保留原有环境，正常退出宿主也保留代码块。
 
-1. `ANTIGRAVITY_RESOLVING_ENVIRONMENT=1`，表示 Antigravity 正在读取启动环境。
-2. 私有状态目录中存在 `enabled` 标记文件。
-3. `curl` 在 0.5 秒内从 `/healthz` 收到 HTTP 200。
-
-任一条件不满足时，脚本保留现有环境。检查通过后，脚本只在本次启动环境中按上述规则处理 `AICODE_ENDPOINT_URL`。
-
-单纯退出宿主会保留登录代码块。要撤销自动配置，请在插件启用期间保存 `autoConfigureShellHook: false`。重新加载时插件先删除启用标记，再移除托管代码块。若标记或代码块被手动修改，需要人工核对。已运行的 Antigravity 必须完全退出并重启才能读取新环境。
+首次修改前备份原文件，检查符号链接、特殊文件和并发修改。切换 Shell 或从 `all` 切回 `app` 会移除多余代码块。撤销时保留用户后续修改。旧版脚本随重新配置更新，已启动的进程请重启以刷新环境。
 
 ### Windows
 
-端口绑定成功后，宿主通过 Windows PowerShell 在 `HKCU\Environment` 中为当前用户设置 `CLOUD_CODE_URL` 和 `GOOGLE_GEMINI_BASE_URL`，在 `GEMINI_API_KEY` 为空或未设置时补充本机占位值 `magpie-agy-byom-local`（不覆盖已有非空密钥），并按上述规则处理 `AICODE_ENDPOINT_URL`。Windows 程序会继承启动进程的环境，同一用户随后打开的其他程序也可能受影响。插件发送设置变更通知以便资源管理器刷新环境。更改后请从开始菜单或资源管理器重启 Antigravity，已有终端可能继续传递先前的值。
+`app` 和 `all` 均通过 PowerShell 修改 `HKCU\Environment` 中的当前用户变量，后续启动的其他程序也可能继承。子进程仅接收必要系统环境和操作请求。`state.json` 保存宿主实例、变量的原始值、注册表类型和预期写入值。`off`、回滚和正常退出时只恢复仍由本插件管理的值。升级时通过同一机制恢复旧版 Gemini 变量，外部修改保留。
 
-插件通过子进程环境变量 `MAGPIE_AGY_BYOM_ENV_REQUEST` 向固定的 PowerShell 脚本传递 JSON 请求，用户无需设置此变量。首次写入前，插件在恢复记录中保存每个变量原先是否存在、未经展开的原值、注册表类型、预期写入值及宿主实例 ID。重复配置保留首次记录。回滚前再次核对变量是否仍由插件管理，只对匹配项恢复原值和类型，原先不存在的变量则删除。外部修改会保留。将开关设为 `false` 并保存后，插件会在重载时执行回滚。
-
-Magpie 的 [readline 关闭处理程序](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.js#L4921-L4924)可能同步退出进程。Windows 宿主优先注册标准输入事件处理程序，并监听进程退出和终止信号，确保正常退出时在释放端口前同步清理一次。未能绑定端口的宿主不参与清理。宿主只恢复与自身实例 ID 匹配的变量。
-
-强制结束进程或断电可能中断清理。Windows 用户变量持久生效，启动时没有登录脚本的健康检查，因此本机服务离线时可能导致请求失败。可重启 Magpie，保持插件启用，关闭自动配置并保存。也可先关闭 Magpie，再运行命令行工具的 `rollback`。恢复未完成时保留恢复记录，`doctor` 通过 `windowsEnvApplied` 和 `windowsEnvStale` 报告状态，不输出注册表值。
+[Magpie 的 readline 关闭处理程序](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.js#L4921-L4924)可能同步退出进程。宿主优先监听标准输入并处理进程退出事件，先取消进行中的设置，再同步恢复本实例对应的变量。强制结束或断电后可重新启用插件并选择 `off`，也可先关闭 Magpie 再运行 `rollback`。恢复后请从开始菜单或资源管理器重启应用。
 
 ## 开发者命令行
 
-在源码目录运行 `node ./bin/magpie-agy-byom.mjs help` 查看[命令行工具](./bin/magpie-agy-byom.mjs)的用法。所有命令都支持 `--json`。
+运行 `node ./bin/magpie-agy-byom.mjs help` 查看[命令行工具](./bin/magpie-agy-byom.mjs)用法，所有命令支持 `--json`。
 
-| 命令 | 行为与输出 |
+| 命令 | 行为 |
 | --- | --- |
-| `start` | 启动本机服务。先按包名 `magpie-agy-byom` 查找 Magpie 插件选项，未找到可用选项时再按本地包根目录查找 |
-| `status` | 读取运行中服务的地址、缓存模型数和路由数 |
-| `doctor` | 只读检查运行环境、网关、本机服务和智能体连接标记。`profileHook` 表示当前 POSIX 登录配置文件中是否有完整的托管代码块 |
-| `apply` | 默认先检查本机服务是否可用，再配置启动环境。`profileUpdated` 表示是否改动 POSIX 登录配置文件 |
-| `rollback` | 撤销环境配置。`profileRestored` 表示是否从 POSIX 登录配置文件移除托管代码块 |
+| `start` | 启动独立服务，按包名或本地包目录查找 Magpie 插件选项。`--google-transport auto` 或 `fetch` 优先于 `MAGPIE_AGY_BYOM_GOOGLE_TRANSPORT` 和插件选项 |
+| `status` | 从运行中的服务读取连接状态、环境模式、实际转发方式、缓存模型数、路由数、槽位及签名计数 |
+| `doctor` | 只读检查 Node、网关、本机服务、本地 Go 程序、登录脚本或 Windows 恢复记录，读取磁盘上的 `shellMode`、`agentState`、`slotsCount`、`signaturesCount` |
+| `apply --shell-mode app` | 检查本机服务后配置启动环境。可选 `all` 或 `off`，关闭时无需服务在线 |
+| `rollback` | 撤销托管环境。`--restore-backup` 只在文件未被改动且备份通过校验时恢复原始快照 |
 
-`start` 和 `doctor` 均可用 `--magpie-url` 指定本机网关地址。`doctor` 不读取插件选项，若在插件中改过网关端口，请在诊断时指定相同的地址。
+`doctor` 按 `--magpie-url`、`MAGPIE_URL`、已连接智能体的 `gatewayUrl`、`http://127.0.0.1:3425` 的优先级选择诊断目标。它不会把本机服务监听端口当成网关探测。顶层 `modelCount` 表示网关返回的可用模型数量，`agentState.modelCount` 表示通过目录校验的智能体授权模型数。`magpieNativeTakeover` 兼容字段取自智能体连接状态。损坏或不可读的记录可能显示 `null`，诊断不会输出密钥或签名原文。
 
-命令行工具通过 `MAGPIE_AGY_BYOM_HOST` 和 `MAGPIE_AGY_BYOM_PORT` 读取本机服务的地址和端口，参数 `--host` 和 `--port` 优先。更改命令行端口不会改变智能体写入的模型地址，该地址始终使用 `3426`。
-
-`doctor --json` 中的 `magpieNativeTakeover` 来自 `settings.json` 的顶层标记 `magpieAgyByomConnected`。标记为 `true` 时，即使没有共享模型也报告 `true`。文件不存在或标记未启用时报告 `false`。文件损坏或不可读时报告 `null`，继续执行其他检查，不输出文件内容。
-
-`apply` 和 `rollback` 只管理环境及其恢复记录，均不写入或备份 `settings.json`。加上 `--dry-run` 可预览操作，登录配置字段此时表示预计发生的改动。`rollback --restore-backup` 仅在登录文件内容与应用配置时一致且快照校验通过时使用备份恢复原文件。
+`start` 可用 `--magpie-url` 指定缺少智能体网关地址时使用的本机网关。`--host` 和 `--port` 优先于 `MAGPIE_AGY_BYOM_HOST` 和 `MAGPIE_AGY_BYOM_PORT`。`apply`、`rollback` 支持 `--dry-run`。
 
 ## 验证范围
 
-在仓库根目录使用 Node.js 22 或更高版本运行以下命令。
+[持续集成](./.github/workflows/ci.yml)在 Linux、macOS 和 Windows 上用 Node.js 22 运行 `npm test`，在 Linux 上用 Bun 运行宿主、服务端和转发模块测试。Go 1.27.4 任务执行 `go vet ./...`、`go test -race ./...` 和 Windows ARM64 交叉编译。[测试](./test/)使用临时目录、虚构凭据与回环模拟服务，Windows 注册表通过模拟执行器验证。实际模型选择器显示效果仍需登录客户端验证。
 
-```sh
-npm test
-node ./scripts/live-smoke.mjs --skip-live-gen
-node ./bin/magpie-agy-byom.mjs doctor --json
-```
+[发布流程](./.github/workflows/release.yml)用 Go 1.27.4 交叉编译 Linux、macOS 和 Windows 的 amd64、arm64 六种目标。每个 `.tar.gz` 或 Windows `.zip` 的根目录只含对应的 `google-transport-v<版本>-<系统>-<架构>` 程序，Windows 文件名附加 `.exe`。工作流生成归档的 SHA-256 清单。手动运行只上传工作流产物，推送与包版本一致的 `v*` 标签时才发布 GitHub Release。
 
-[持续集成](./.github/workflows/ci.yml)在向 `main` 推送或提交拉取请求时，使用 Node.js 22 在 Linux、macOS 和 Windows 上运行 `npm test`。[自动化测试](./test/)覆盖回环路由、模型标识、宿主退出和临时用户目录中的配置恢复。Windows 测试使用模拟注册表和进程执行器。[冒烟测试](./scripts/live-smoke.mjs)使用模拟的 Google 服务和真实的 Magpie 网关。`--skip-live-gen` 只读取网关模型列表，省略该选项将发起三次真实生成请求，可能消耗配额。模型选择器的实际显示效果需要登录 Antigravity 桌面客户端验证。
+[冒烟脚本](./scripts/live-smoke.mjs)通过 `fetch()` 访问模拟的 Google 服务，不自动下载程序，只访问指定的本机 Magpie 网关，不读取已安装插件的智能体状态，槽位和签名仅保存在内存。先确认原生模型的归属，再向模拟的 Google 服务发送测试提示。`npm run smoke -- --skip-live-gen` 检查服务身份、Google 路由和模型发现。省略 `--skip-live-gen` 会发送三次真实生成请求，可能消耗配额。
 
 ## 致谢与参考项目
 

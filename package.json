@@ -1,6 +1,6 @@
 {
   "name": "magpie-agy-byom",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "magpie-agy-byom 让你在 Google Antigravity 中使用本机 Magpie 网关提供的模型，并保留原生 Gemini 模型。",
   "author": "wm26hua",
   "license": "MIT",
@@ -11,7 +11,11 @@
   "homepage": "https://github.com/wm26hua/magpie-agy-byom#readme",
   "bugs": { "url": "https://github.com/wm26hua/magpie-agy-byom/issues" },
   "keywords": ["magpie-plugin", "magpie", "antigravity", "byom", "gemini", "v1internal"],
-  "files": ["plugin/", "src/", "bin/", "README.md", "DESIGN.md", "LICENSE"],
+  "files": [
+    "plugin/*.js", "plugin/ui/settings.html", "plugin/ui/settings.js", "plugin/ui/settings.css",
+    "src/*.mjs", "bin/magpie-agy-byom.mjs", "scripts/build-transport.mjs",
+    "native-src/go.mod", "native-src/main.go", "README.md", "DESIGN.md", "LICENSE"
+  ],
   "type": "module",
   "engines": { "node": ">=22.0.0" },
   "main": "./plugin/host.js",
@@ -21,6 +25,7 @@
   "scripts": {
     "start": "node ./bin/magpie-agy-byom.mjs start",
     "test": "node --test test/*.test.mjs",
+    "build:transport": "node ./scripts/build-transport.mjs",
     "smoke": "node ./scripts/live-smoke.mjs"
   },
   "magpie": {
@@ -42,7 +47,9 @@
       "gatewayPort": 3425,
       "requestTimeoutMs": 120000,
       "catalogCacheTtlMs": 15000,
-      "autoConfigureShellHook": true
+      "shellMode": "app",
+      "googleTransport": "auto",
+      "thoughtSignatureStore": true
     }
   }
 }

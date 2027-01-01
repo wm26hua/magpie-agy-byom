@@ -24,23 +24,44 @@
     <fieldset id="fields" disabled>
       <legend data-en="magpie-agy-byom settings">magpie-agy-byom 设置</legend>
       <label>
-        <span><b data-en="Magpie gateway port">Magpie 网关端口</b><small data-en="Use a local port from 1024 to 65535. Port 3426 is reserved for magpie-agy-byom.">请输入 1024 至 65535 之间的本机端口。端口 3426 由 magpie-agy-byom 使用。</small></span>
+        <span><b data-en="Magpie gateway port">Magpie 网关端口</b><small data-en="Use a local port from 1024 to 65535, excluding 3426. The agent’s gateway URL takes precedence.">本机端口范围为 1024 至 65535，保留端口 3426 除外。优先使用智能体提供的网关地址。</small></span>
         <span class="control"><input id="gatewayPort" type="number" min="1024" max="65535" step="1" required value="3425" inputmode="numeric"></span>
       </label>
       <label>
-        <span><b data-en="Request timeout">请求超时</b><small data-en="Allow 5 seconds to 10 minutes per request, including streaming.">单次请求的时间上限，包含流式响应时间。可设为 5 秒至 10 分钟。</small></span>
+        <span><b data-en="Response and stream idle timeout">响应/流空闲超时</b><small data-en="Wait 5 seconds to 10 minutes for a response or the next chunk of a stream.">等待响应或下一个流式片段的时间上限。可设为 5 秒至 10 分钟。</small></span>
         <span class="control"><input id="requestTimeoutMs" type="number" min="5000" max="600000" step="1" required value="120000" inputmode="numeric">ms</span>
       </label>
       <label>
-        <span><b data-en="Model catalog cache">模型列表缓存时间</b><small data-en="Reuse the model list for 1 second to 5 minutes, then refresh on the next request.">可设为 1 秒至 5 分钟，过期后在下次查询时刷新。</small></span>
+        <span><b data-en="Model catalog cache">模型列表缓存时间</b><small data-en="Cache gateway discovery for 1 second to 5 minutes in standalone mode only. Agent model changes take effect on the next request.">仅在独立运行时缓存网关模型列表，可设为 1 秒至 5 分钟。智能体勾选的模型有变化时，下次请求立即生效。</small></span>
         <span class="control"><input id="catalogCacheTtlMs" type="number" min="1000" max="300000" step="1" required value="15000" inputmode="numeric">ms</span>
+      </label>
+      <label>
+        <span>
+          <b data-en="Auto-configure Antigravity environment">自动配置 Antigravity 环境</b>
+          <small data-en="On Linux and macOS, choose where to set CLOUD_CODE_URL. Open a new terminal for agy. On Windows, both modes set it for the current user. Turning this off restores managed settings on reload.">Linux 和 macOS 可选择在哪些环境中设置 CLOUD_CODE_URL。使用 agy 时请新开终端。Windows 上两种启用模式均设置当前用户变量。关闭后，插件会在重新加载时撤销配置。</small>
+        </span>
+        <select id="shellMode">
+          <option value="app" data-en="Antigravity app only (recommended)">仅 Antigravity 应用（推荐）</option>
+          <option value="all" data-en="App and agy CLI in terminals">应用 + 终端 agy CLI</option>
+          <option value="off" data-en="Off">关闭自动配置</option>
+        </select>
+      </label>
+      <label>
+        <span>
+          <b data-en="Google transport">Google 请求转发方式</b>
+          <small data-en="Auto downloads and verifies the Go helper for this platform from GitHub Releases. Requests use fetch while it is unavailable. Fetch only disables downloads.">自动模式从 GitHub Releases 下载并校验适用于本机的 Go 转发器。转发器不可用时使用 fetch。仅使用 fetch 时不会下载。</small>
+        </span>
+        <select id="googleTransport">
+          <option value="auto" data-en="Auto · prefer Go (recommended)">自动优先 Go 转发器（推荐）</option>
+          <option value="fetch" data-en="JS fetch only">仅使用 JS fetch</option>
+        </select>
       </label>
       <label class="hook">
         <span>
-          <b data-en="Auto-configure Antigravity environment">自动配置 Antigravity 环境</b>
-          <small data-en="Linux and macOS use a login script. Windows sets user environment variables. Uncheck and save to remove the login block or restore managed variables on reload.">Linux 和 macOS 会在登录脚本中加入配置，Windows 会设置当前用户的环境变量。取消勾选并保存后，插件会在重新加载时移除相应代码块或恢复原有变量。</small>
+          <b data-en="Restore matching tool call signatures">跨模型工具调用签名恢复</b>
+          <small data-en="Enabled by default. Locally saved signatures are restored only for matching calls in the same session and base model, even when reasoning effort changes.">默认开启。仅当会话、基础模型和工具调用都匹配时，才会恢复本机保存的签名。切换推理强度后仍可恢复。</small>
         </span>
-        <input id="autoConfigureShellHook" type="checkbox" checked>
+        <input id="thoughtSignatureStore" type="checkbox" checked>
       </label>
       <div class="actions">
         <button id="save" type="button" data-en="Save settings">保存设置</button>

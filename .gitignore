@@ -5,3 +5,11 @@ node_modules/
 .env.*
 coverage/
 tmp/
+
+# Local Go helper builds and release archives
+google-transport
+google-transport.exe
+google-transport-v*
+/native-src/*.test
+/native-src/*.test.exe
+.google-transport-*/

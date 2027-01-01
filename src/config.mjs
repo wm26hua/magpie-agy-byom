@@ -1,7 +1,9 @@
 import { execFile } from 'node:child_process';
 import { isIPv4 } from 'node:net';
-import { dirname } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { normalizeGatewayUrl } from '../plugin/agent.js';
 
 export const DEFAULT_CONFIG = Object.freeze({
   host: '127.0.0.1',
@@ -11,15 +13,60 @@ export const DEFAULT_CONFIG = Object.freeze({
   modelPrefix: 'magpie/',
   catalogCacheTtlMs: 15_000,
   requestTimeoutMs: 120_000,
+  drainTimeoutMs: 15_000,
+  shellMode: 'app',
+  googleTransport: 'auto',
   autoConfigureShellHook: true,
+  thoughtSignatureStore: true,
 });
+
+export function getStatePaths(homeDir = homedir()) {
+  const bridgeDir = join(homeDir, '.config', 'magpie-agy-byom');
+  return {
+    bridgeDir,
+    binDir: join(bridgeDir, 'bin'),
+    agentStateFile: join(bridgeDir, 'agent-state.json'),
+    slotsFile: join(bridgeDir, 'slots.json'),
+    signaturesFile: join(bridgeDir, 'signatures.json'),
+  };
+}
+
+export const isShellMode = mode => ['app', 'all', 'off'].includes(mode);
+export const isGoogleTransport = mode => mode === 'auto' || mode === 'fetch';
+
+const POWERSHELL_ENV = new Set([
+  'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATH', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE',
+  'HOME', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'PSMODULEPATH',
+]);
+
+export function scopedPowerShellEnv(env, extra) {
+  const safe = Object.entries(env).filter(([name]) => POWERSHELL_ENV.has(name.toUpperCase()));
+  return { ...Object.fromEntries(safe), ...extra };
+}
+
+export function resolveShellMode({ shellMode, autoConfigureShellHook } = {}) {
+  if (shellMode !== undefined) {
+    if (!isShellMode(shellMode)) throw new TypeError('shellMode must be app, all or off.');
+    return shellMode;
+  }
+  if (autoConfigureShellHook !== undefined && typeof autoConfigureShellHook !== 'boolean') {
+    throw new TypeError('autoConfigureShellHook must be a boolean.');
+  }
+  return autoConfigureShellHook === false ? 'off' : DEFAULT_CONFIG.shellMode;
+}
 
 export function isLoopback(host) {
   return host === 'localhost' || host === '::1' || host === '[::1]' ||
     (isIPv4(host) && host.startsWith('127.'));
 }
 
-function baseUrl(name, value) {
+export function loopbackPort(url) {
+  const { hostname, port, protocol } = new URL(url);
+  if (isLoopback(hostname)) return Number(port || (protocol === 'https:' ? 443 : 80));
+}
+
+export function baseUrl(name, value) {
+  if (name === 'gatewayUrl') return normalizeGatewayUrl(value);
   const url = URL.canParse(value) ? new URL(value) : null;
   if (!url || !['http:', 'https:'].includes(url.protocol) || url.port === '0' || url.username || url.password ||
       url.href.includes('?') || url.href.includes('#')) {
@@ -51,7 +98,14 @@ export function parseMagpiePluginOptions(raw) {
   }
   if (valid(raw.requestTimeoutMs, 5000, 600_000)) allowed.requestTimeoutMs = raw.requestTimeoutMs;
   if (valid(raw.catalogCacheTtlMs, 1000, 300_000)) allowed.catalogCacheTtlMs = raw.catalogCacheTtlMs;
-  if (typeof raw.autoConfigureShellHook === 'boolean') allowed.autoConfigureShellHook = raw.autoConfigureShellHook;
+  if (isShellMode(raw.shellMode)) {
+    allowed.shellMode = raw.shellMode;
+    allowed.autoConfigureShellHook = raw.shellMode !== 'off';
+  } else if (typeof raw.autoConfigureShellHook === 'boolean') {
+    allowed.autoConfigureShellHook = raw.autoConfigureShellHook;
+  }
+  if (isGoogleTransport(raw.googleTransport)) allowed.googleTransport = raw.googleTransport;
+  if (typeof raw.thoughtSignatureStore === 'boolean') allowed.thoughtSignatureStore = raw.thoughtSignatureStore;
   return allowed;
 }
 
@@ -82,6 +136,14 @@ export function loadConfig(overrides = {}, env = process.env, pluginOptions = {}
   const magpieUrl = baseUrl('magpieUrl', overrides.magpieUrl ?? env.MAGPIE_URL ??
     options.magpieUrl ?? pluginOptions?.magpieUrl ?? defaults.magpieUrl);
   const officialUrl = baseUrl('officialUrl', overrides.officialUrl ?? env.OFFICIAL_CLOUD_CODE_URL ?? defaults.officialUrl);
+  const shellMode = resolveShellMode(overrides.shellMode !== undefined || overrides.autoConfigureShellHook !== undefined
+    ? overrides : options);
+  const thoughtSignatureStore = overrides.thoughtSignatureStore ?? options.thoughtSignatureStore ?? defaults.thoughtSignatureStore;
+  if (typeof thoughtSignatureStore !== 'boolean') throw new TypeError('thoughtSignatureStore must be a boolean.');
+  const googleTransport = overrides.googleTransport ?? env.MAGPIE_AGY_BYOM_GOOGLE_TRANSPORT ??
+    options.googleTransport ?? defaults.googleTransport;
+  if (!isGoogleTransport(googleTransport)) throw new TypeError('googleTransport must be auto or fetch.');
+  const paths = getStatePaths(overrides.homeDir);
   return {
     host: host === '[::1]' ? '::1' : host,
     port,
@@ -92,7 +154,17 @@ export function loadConfig(overrides = {}, env = process.env, pluginOptions = {}
       overrides.catalogCacheTtlMs ?? options.catalogCacheTtlMs ?? defaults.catalogCacheTtlMs, 0, 2 ** 31 - 1),
     requestTimeoutMs: integer('requestTimeoutMs',
       overrides.requestTimeoutMs ?? options.requestTimeoutMs ?? defaults.requestTimeoutMs, 1, 2 ** 31 - 1),
-    autoConfigureShellHook: typeof overrides.autoConfigureShellHook === 'boolean'
-      ? overrides.autoConfigureShellHook : options.autoConfigureShellHook ?? defaults.autoConfigureShellHook,
+    drainTimeoutMs: integer('drainTimeoutMs',
+      overrides.drainTimeoutMs ?? env.MAGPIE_AGY_BYOM_DRAIN_TIMEOUT_MS ?? defaults.drainTimeoutMs, 500, 60_000),
+    shellMode,
+    autoConfigureShellHook: shellMode !== 'off',
+    thoughtSignatureStore,
+    googleTransport,
+    goHelperPath: overrides.goHelperPath ?? env.MAGPIE_AGY_BYOM_GO_HELPER,
+    autoDownload: overrides.autoDownload !== false && env.MAGPIE_AGY_BYOM_NO_DOWNLOAD !== '1',
+    binDir: overrides.binDir ?? paths.binDir,
+    agentStateFile: overrides.agentStateFile === undefined ? paths.agentStateFile : overrides.agentStateFile,
+    slotsFile: overrides.slotsFile === undefined ? paths.slotsFile : overrides.slotsFile,
+    signaturesFile: overrides.signaturesFile === undefined ? paths.signaturesFile : overrides.signaturesFile,
   };
 }

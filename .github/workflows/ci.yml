@@ -20,4 +20,37 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
       - run: npm test
+
+  bun:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - run: bun test test/host.test.mjs test/server.test.mjs test/transport.test.mjs
+
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - run: go vet ./...
+        working-directory: native-src
+      - run: go test -race ./...
+        working-directory: native-src
+      - name: Cross-compile Windows ARM64
+        run: node scripts/build-transport.mjs --os windows --arch arm64 --out "$RUNNER_TEMP/helper.exe"
