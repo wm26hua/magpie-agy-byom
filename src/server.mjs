@@ -15,6 +15,7 @@ import {
 import { createSignatureStore } from './signatures.mjs';
 
 const MODEL_ACTIONS = new Set(['generateContent', 'streamGenerateContent', 'countTokens']);
+const EVENT_STREAM = /^text\/event-stream\s*(?:;|$)/i;
 const MAX_ENVELOPE_BYTES = 64 * 1024 * 1024;
 const decompress = promisify(unzip);
 
@@ -46,9 +47,20 @@ function fail(res, code, message, status) {
 }
 
 async function relay(upstream, res, signal, options) {
-  res.writeHead(upstream.status, filterUpstreamResponseHeaders(upstream.headers, options));
+  const headers = filterUpstreamResponseHeaders(upstream.headers, options);
+  res.writeHead(upstream.status, headers);
   if (!upstream.body) return res.end();
+  if (EVENT_STREAM.test(headers['content-type'])) res.flushHeaders();
   await pipeline(Readable.fromWeb(upstream.body), res, { signal });
+}
+
+function pathEffort(route, body) {
+  // Magpie treats a URL suffix as a fixed effort, overriding the Gemini body.
+  const { thinkingLevel, thinkingBudget } = body.generationConfig?.thinkingConfig ?? {};
+  if (thinkingBudget === 0) return '';
+  if (thinkingLevel == null) return thinkingBudget == null ? route.effort : '';
+  const level = typeof thinkingLevel === 'string' ? thinkingLevel.toLowerCase() : '';
+  return /^(?:low|medium|high|xhigh|max|ultra)$/.test(level) ? level : '';
 }
 
 async function readRequestBody(req, res) {
@@ -192,8 +204,9 @@ export function createBridgeServer(options = {}) {
       return fail(res, 400, 'Invalid Gemini request', 'INVALID_ARGUMENT');
     }
     const scope = { sessionId: json.sessionId || json.request?.sessionId || null, baseModelId: route.magpieModelId };
-    if (config.thoughtSignatureStore) body = signatures.restoreInboundPayload(body, scope);
-    const target = buildMagpieGeneratePath(route.magpieModelId, route.effort, action);
+    // A disabled store still removes stand-ins from previously saved chats.
+    body = signatures.restoreInboundPayload(body, scope);
+    const target = buildMagpieGeneratePath(route.magpieModelId, pathEffort(route, body), action);
     // Rebuild the query so a Google key or access token cannot reach the gateway.
     const streaming = action === 'streamGenerateContent';
     const alt = streaming ? '?alt=sse' : '';
@@ -201,7 +214,7 @@ export function createBridgeServer(options = {}) {
       method, headers: buildMagpieHeaders(req.headers), body: JSON.stringify(body), signal, redirect: 'manual',
     });
     if (!response.ok || action === 'countTokens') return relay(response, res, signal);
-    if (streaming && (!response.body || !/^text\/event-stream\s*(?:;|$)/i.test(response.headers.get('content-type')))) {
+    if (streaming && (!response.body || !EVENT_STREAM.test(response.headers.get('content-type')))) {
       await response.body?.cancel();
       return fail(res, 502, 'Upstream request failed', 'UNAVAILABLE');
     }

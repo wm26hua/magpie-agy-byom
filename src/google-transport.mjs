@@ -127,23 +127,36 @@ async function install(spec, base, fetchImpl, env, signal) {
     if (!stat.isFile() || !stat.size || stat.nlink !== 1) throw new Error('Invalid transport binary')
     if (process.platform !== 'win32') await chmod(file, 0o700)
     signal.throwIfAborted()
-    if (!lstatSync(binaryPath, { throwIfNoEntry: false })) await rename(file, binaryPath)
+    const existing = lstatSync(binaryPath, { throwIfNoEntry: false })
+    if (existing && !existing.isFile()) throw new Error('Unsafe binary path')
+    if (!existing || !executable(binaryPath, true)) await rename(file, binaryPath)
   } finally { await rm(cwd, { recursive: true, force: true }) }
 }
 
-// A reload can overlap the previous host. Share one bounded download attempt
-// per release, including failed attempts, and never await it on a request.
+// Overlapping hosts share an install. A canceled host must not block a reload.
 function bootstrap(spec, base, fetchImpl, env) {
-  const key = `${base}/${spec.archiveName}`
-  if (!downloads.has(key)) {
-    const controller = new AbortController()
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
-    const done = install(spec, base, fetchImpl, env, signal).then(() => true, () => false)
-    downloads.set(key, { done, controller, users: 0 })
-  }
+  const key = `${base}/${spec.archiveName}\0${resolve(spec.binaryPath)}`
   const shared = downloads.get(key)
-  shared.users++
-  return shared
+  if (shared?.retryAt > Date.now()) return null
+  if (shared?.done) {
+    shared.users++
+    return shared
+  }
+  const controller = new AbortController()
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
+  const evict = () => {
+    if (downloads.get(key)?.controller === controller) downloads.delete(key)
+  }
+  signal.addEventListener('abort', evict, { once: true })
+  const done = install(spec, base, fetchImpl, env, signal).then(() => true, () => false).then(ok => {
+    signal.removeEventListener('abort', evict)
+    if (ok || signal.aborted) evict()
+    else downloads.set(key, { retryAt: Date.now() + 15_000 })
+    return ok
+  })
+  const attempt = { done, controller, users: 1 }
+  downloads.set(key, attempt)
+  return attempt
 }
 
 const childKeys = new Set(['SYSTEMROOT', 'WINDIR', 'PATH', 'HOME', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'HTTPS_PROXY', 'NO_PROXY'])
@@ -296,11 +309,13 @@ export function createGoogleTransport({
     const file = find()
     if (file) return start(file)
     if (!spec || !autoDownload || env.MAGPIE_AGY_BYOM_NO_DOWNLOAD === '1') return false
-    error = null
     download = bootstrap(spec, releaseBaseUrl ?? spec.releaseBaseUrl, fetchImpl, env)
-    const installedFile = await download.done ? find() : null
-    download = null
-    if (installedFile) return start(installedFile)
+    if (download) {
+      error = null
+      const installedFile = await download.done ? find() : null
+      download = null
+      if (installedFile) return start(installedFile)
+    }
     error = 'download-failed'
     return false
   }
@@ -311,7 +326,10 @@ export function createGoogleTransport({
     if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || /[\\#\x00-\x1f]/.test(path)) {
       throw new TypeError('Expected a relative Google request path.')
     }
-    if (!download && !worker && !closing) start(find())
+    if (!download && !worker && !closing) {
+      if (error === 'download-failed') void initialize()
+      else start(find())
+    }
     const current = worker
     if (current && !current.started) {
       // An early abort must not wait out the helper handshake.

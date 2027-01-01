@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -117,11 +118,13 @@ func endpoint(raw string, proxy bool) *url.URL {
 
 func newClient(proxy string) *http.Client {
 	transport := &http.Transport{
-		Proxy:              http.ProxyFromEnvironment,
-		DisableCompression: true,
-		TLSNextProto:       make(map[string]func(string, *tls.Conn) http.RoundTripper),
-		TLSClientConfig:    &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}},
-		IdleConnTimeout:    90 * time.Second,
+		Proxy:               http.ProxyFromEnvironment,
+		DialContext:         (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 15 * time.Second,
+		DisableCompression:  true,
+		TLSNextProto:        make(map[string]func(string, *tls.Conn) http.RoundTripper),
+		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}},
+		IdleConnTimeout:     90 * time.Second,
 	}
 	if proxy != "" {
 		u := endpoint(proxy, true)
