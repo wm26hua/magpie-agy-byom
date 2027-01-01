@@ -9,7 +9,7 @@ import test from 'node:test';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { runInNewContext } from 'node:vm';
 import {
-  applyBridge, cleanupWindowsEnvSync, getPaths, getStatus, resolveLoginProfile,
+  applyBridge, cleanupWindowsEnvSync, getPaths, resolveLoginProfile,
   rollbackBridge, runDoctor, syncShellHookPreference,
 } from '../src/ops.mjs';
 import { agent, connect } from '../plugin/agent.js';
@@ -20,19 +20,18 @@ import { listenLoopback } from '../src/server.mjs';
 const execute = promisify(execFile);
 const read = path => readFileSync(path, 'utf8');
 const mode = path => statSync(path).mode & 0o777;
-const login = '# Existing login hook\n. "$HOME/.config/agy-byom/env.sh"\n';
+const login = '# Existing login hook\n. "$HOME/.config/example/env.sh"\n';
 const settings = {
   appearance: { theme: 'dark' },
   customModelsConfig: {
     unrelated: true,
-    customModels: { existing: { label: 'Keep me', modelName: 'gemini-api://existing' } },
+    customModels: { existing: { label: 'Keep me', modelName: 'provider/existing' } },
   },
 };
 const settingsText = JSON.stringify(settings, null, 2) + '\n';
 function fixturePaths(homeDir, env, platform) {
   return { ...getPaths(homeDir, env, platform), settingsPath: join(homeDir, '.gemini', 'antigravity', 'settings.json') };
 }
-const agyByomEndpoint = 'http://127.0.0.1:24180'; // minhdevtry/agy-byom fixture. Never contacted.
 
 test('the root package registers one host, an agent and a sandboxed settings panel', () => {
   const dir = new URL('../', import.meta.url);
@@ -54,7 +53,7 @@ test('the root package registers one host, an agent and a sandboxed settings pan
   assert.equal(Object.hasOwn(magpie, 'service'), false);
   assert.equal(magpie.permissions?.length ?? 0, 0);
   assert.deepEqual(magpie.options, {
-    gatewayPort: 3425, requestTimeoutMs: 120000, catalogCacheTtlMs: 15000,
+    gatewayPort: 3425, catalogCacheTtlMs: 15000,
     shellMode: 'app', googleTransport: 'auto', thoughtSignatureStore: true,
   });
   assert.equal(magpie.panels.length, 1);
@@ -73,12 +72,11 @@ test('the root package registers one host, an agent and a sandboxed settings pan
   assert.deepEqual(sources, ['_magpie/bridge.js', 'settings.js']);
   assert.match(scripts[1][1], /\bdefer\b/);
   assert.doesNotMatch(html, /\son\w+\s*=|<form\b/i);
-  assert.doesNotMatch(html, /id="autoConfigureShellHook"/);
   assert.match(html, /<select id="shellMode">/);
   assert.match(html, /<select id="googleTransport">/);
   assert.deepEqual([...html.matchAll(/<option value="(\w+)"/g)].map(match => match[1]), ['app', 'all', 'off', 'auto', 'fetch']);
   assert.match(html, /id="thoughtSignatureStore"[^>]*type="checkbox"[^>]*checked/);
-  assert.match(html, /响应\/流空闲超时/);
+  assert.deepEqual([...html.matchAll(/<input id="(\w+)" type="number"/g)].map(match => match[1]), ['gatewayPort', 'catalogCacheTtlMs']);
   assert.match(html, /data-copy="http:\/\/127\.0\.0\.1:3426\/"/);
   assert.match(html, /<html lang="zh-CN">/);
   assert.match(html, /data-en="Auto-configure Antigravity environment">自动配置 Antigravity 环境</);
@@ -124,7 +122,7 @@ test('CLI apply, doctor and status report typed counters and never echo private 
   })));
   writeFileSync(paths.slotsFile, JSON.stringify({ version: 1, slots: ['private-slot', 'b'] }));
   writeFileSync(paths.signaturesFile, JSON.stringify({ version: 1, entries: ['private-signature'] }));
-  const agentState = { exists: true, connected: true, enabled: true, modelCount: 1 };
+  const agentState = { exists: true, connected: true, enabled: true, modelCount: 2 };
   const doctor = await cli('doctor', ...base);
   const self = await cli('doctor', ...base, '--magpie-url', `http://localhost:${options.port}`);
   assert.equal(self.magpieReachable, false);
@@ -147,12 +145,12 @@ test('CLI apply, doctor and status report typed counters and never echo private 
     res.end(JSON.stringify({
       googleTransport: { ...googleTransport, binaryPath: 'private-path' },
       ok: true, shellMode: 'all', agentState: { ...agentState, secret: 'private-state' },
-      slotsCount: 2, signaturesCount: 1, catalog: { cachedModelCount: 1, routeCount: 3, secret: 'private-catalog' },
+      slotsCount: 2, signaturesCount: 1, catalog: { cachedModelCount: 2, routeCount: 3, secret: 'private-catalog' },
     }));
   });
   assert.deepEqual(await cli('status', '--port', String(port)), {
     ok: true, origin: `http://127.0.0.1:${port}`, shellMode: 'all', agentState, googleTransport,
-    slotsCount: 2, signaturesCount: 1, catalog: { cachedModelCount: 1, routeCount: 3 },
+    slotsCount: 2, signaturesCount: 1, catalog: { cachedModelCount: 2, routeCount: 3 },
   });
   if (process.platform !== 'win32') {
     assert.equal((await cli('apply', '--home', homeDir, '--shell-mode', 'off')).rolledBack, true);
@@ -169,10 +167,14 @@ async function settingsPanel(options = {}) {
   const save = getElementById('save');
   save.textContent = '保存设置';
   save.dataset.en = 'Save settings';
-  const port = { id: 'gatewayPort', min: '1024', max: '65535', defaultValue: '3425', valueAsNumber: 3425, focus() {} };
+  for (const [id, min, max, defaultValue] of [
+    ['gatewayPort', '1024', '65535', '3425'], ['catalogCacheTtlMs', '1000', '300000', '15000'],
+  ]) {
+    fields.set(id, { id, min, max, defaultValue, focus() {}, get valueAsNumber() { return Number(this.value); } });
+  }
   const document = {
     documentElement: {}, getElementById,
-    querySelectorAll: selector => selector === '[data-en]' ? [save] : [port],
+    querySelectorAll: selector => selector === '[data-en]' ? [save] : [],
   };
   let setTheme;
   const writes = [];
@@ -183,12 +185,12 @@ async function settingsPanel(options = {}) {
   await runInNewContext(read(new URL('../plugin/ui/settings.js', import.meta.url)), {
     document, magpie, setTimeout: callback => callback(),
   });
-  return { document, getElementById, save, port, setTheme, writes };
+  return { document, getElementById, save, setTheme, writes };
 }
 
-test('settings migrate the legacy hook, validate modes, save signatures and preserve unrelated options', async () => {
+test('settings validate shell and transport modes, save signatures and preserve unrelated options', async () => {
   const { getElementById, save, writes } = await settingsPanel({
-    autoConfigureShellHook: false, googleTransport: 'fetch', thoughtSignatureStore: false, unrelated: true,
+    shellMode: 'off', googleTransport: 'fetch', thoughtSignatureStore: false, unrelated: true,
   });
   const mode = getElementById('shellMode');
   const store = getElementById('thoughtSignatureStore');
@@ -205,18 +207,27 @@ test('settings migrate the legacy hook, validate modes, save signatures and pres
   assert.equal(getElementById('notice').dataset.error, 'true');
   assert.deepEqual(writes, []);
   mode.value = 'all';
+  const cache = getElementById('catalogCacheTtlMs');
+  cache.value = '999';
   await save.click();
-  assert.deepEqual(writes, [{ shellMode: 'all', googleTransport: 'fetch', thoughtSignatureStore: false, gatewayPort: 3425, unrelated: true }]);
+  assert.deepEqual(writes, []);
+  cache.value = '1000';
+  await save.click();
+  assert.deepEqual(writes, [{
+    shellMode: 'all', googleTransport: 'fetch', thoughtSignatureStore: false,
+    gatewayPort: 3425, catalogCacheTtlMs: 1000, unrelated: true,
+  }]);
   getElementById('defaults').click();
   assert.equal(transport.value, 'auto');
+  assert.equal(cache.valueAsNumber, 15000);
   assert.equal(mode.value, 'app');
   assert.equal(store.checked, true);
-  const explicit = await settingsPanel({ shellMode: 'all', autoConfigureShellHook: false });
-  assert.equal(explicit.getElementById('shellMode').value, 'all');
+  const invalid = await settingsPanel({ shellMode: 'invalid' });
+  assert.equal(invalid.getElementById('shellMode').value, 'app');
 });
 
 test('settings default to Chinese and follow explicit English locale changes, including live messages', async () => {
-  const { document, getElementById, save, port, setTheme } = await settingsPanel();
+  const { document, getElementById, save, setTheme } = await settingsPanel();
   assert.equal(document.documentElement.lang, 'zh-CN');
   assert.equal(save.textContent, '保存设置');
   getElementById('fields').input();
@@ -229,7 +240,7 @@ test('settings default to Chinese and follow explicit English locale changes, in
     assert.equal(save.textContent, english ? 'Save settings' : '保存设置');
     assert.equal(notice.textContent, english ? 'Unsaved changes' : '有未保存的更改');
   }
-  port.valueAsNumber = 3426;
+  getElementById('gatewayPort').value = '3426';
   await save.click();
   assert.equal(notice.dataset.error, 'true');
   assert.match(notice.textContent, /端口 3426 由 magpie-agy-byom 使用/);
@@ -290,10 +301,9 @@ test('agent keeps literal IDs and normalizes only checked model metadata', () =>
   ] });
 });
 
-test('config resolves legacy preferences, bounded drain time, signature policy and private paths', () => {
+test('config resolves shell mode, bounded drain time, signature policy and private paths', () => {
   const defaults = loadConfig({}, {});
   assert.equal(defaults.shellMode, 'app');
-  assert.equal(defaults.autoConfigureShellHook, true);
   assert.equal(defaults.thoughtSignatureStore, true);
   assert.equal(defaults.drainTimeoutMs, 15000);
   assert.equal(defaults.googleTransport, 'auto');
@@ -312,15 +322,9 @@ test('config resolves legacy preferences, bounded drain time, signature policy a
   assert.throws(() => loadConfig({ googleTransport: 'invalid' }, {}), /googleTransport/);
   assert.throws(() => loadConfig({}, { MAGPIE_AGY_BYOM_GOOGLE_TRANSPORT: 'go' }), /googleTransport/);
   assert.deepEqual(parseMagpiePluginOptions({ googleTransport: 'go', goHelperPath: '/bad', binDir: '/bad' }), {});
-  for (const autoConfigureShellHook of [true, false]) {
-    const config = loadConfig({}, {}, { autoConfigureShellHook });
-    assert.equal(config.shellMode, autoConfigureShellHook ? 'app' : 'off');
-    assert.equal(config.autoConfigureShellHook, autoConfigureShellHook);
-  }
   for (const shellMode of ['app', 'all', 'off']) {
-    const config = loadConfig({}, {}, { shellMode, autoConfigureShellHook: shellMode === 'off', thoughtSignatureStore: false });
+    const config = loadConfig({}, {}, { shellMode, thoughtSignatureStore: false });
     assert.equal(config.shellMode, shellMode);
-    assert.equal(config.autoConfigureShellHook, shellMode !== 'off');
     assert.equal(config.thoughtSignatureStore, false);
   }
   assert.deepEqual(parseMagpiePluginOptions({ shellMode: 'bad', agentStateFile: 'untrusted', thoughtSignatureStore: 'false' }), {});
@@ -370,27 +374,27 @@ test('the shell preference manages one block and backup across reloads, leaving 
     const profile = join(homeDir, file);
     writeFileSync(profile, login);
     const paths = fixturePaths(homeDir, env, 'linux');
-    const backup = `${profile}.agy-byom.bak`;
+    const backup = `${profile}.user.bak`;
     writeFileSync(backup, 'existing');
     mkdirSync(dirname(paths.settingsPath), { recursive: true });
     writeFileSync(paths.settingsPath, settingsText);
     const inode = statSync(paths.settingsPath).ino;
-    const sync = autoConfigureShellHook => syncShellHookPreference({ homeDir, env, platform: 'linux', autoConfigureShellHook });
-    await sync(false);
+    const sync = shellMode => syncShellHookPreference({ homeDir, env, platform: 'linux', shellMode });
+    await sync('off');
     assert.equal(existsSync(paths.backupsDir), false);
-    assert.equal((await sync(true)).profileUpdated, true);
-    assert.equal((await sync(true)).profileUpdated, false);
+    assert.equal((await sync('app')).profileUpdated, true);
+    assert.equal((await sync('app')).profileUpdated, false);
     assert.equal(readdirSync(paths.backupsDir).length, 1);
     assert.equal(existsSync(paths.enabledFile), true);
     assert.equal(read(profile).split('# >>> magpie-agy-byom >>>').length, 2);
     env.SHELL = file === '.profile' ? '/bin/zsh' : '/bin/sh';
     const moved = resolveLoginProfile(homeDir, env);
-    await sync(true);
+    await sync('app');
     assert.equal(read(profile), login);
     assert.match(read(moved), /# >>> magpie-agy-byom >>>/);
-    assert.equal((await sync(false)).profileRestored, true);
+    assert.equal((await sync('off')).profileRestored, true);
     assert.equal(existsSync(moved), false);
-    assert.equal((await sync(false)).rolledBack, false);
+    assert.equal((await sync('off')).rolledBack, false);
     assert.equal(read(profile), login);
     assert.equal(existsSync(paths.enabledFile), false);
     assert.equal(read(backup), 'existing');
@@ -403,7 +407,6 @@ test('the shell preference manages one block and backup across reloads, leaving 
 const absent = { existed: false, value: null, kind: null };
 const stringValue = (value, kind = 'REG_SZ') => ({ existed: true, value, kind });
 const bridgeValue = stringValue('http://127.0.0.1:3426');
-const localKeyValue = stringValue('magpie-agy-byom-local');
 
 function mockWindows(t, initial = {}) {
   const homeDir = mkdtempSync(join(tmpdir(), 'magpie-windows-'));
@@ -422,10 +425,11 @@ function mockWindows(t, initial = {}) {
     assert.match(args.at(-1), /\$env:MAGPIE_AGY_BYOM_ENV_REQUEST\b/);
     const { action, changes, names = Object.keys(changes) } = JSON.parse(options.env.MAGPIE_AGY_BYOM_ENV_REQUEST);
     assert.ok(['read', 'apply', 'restore'].includes(action));
-    calls.push({ action, sync, script: args.at(-1), envNames: Object.keys(options.env), names });
+    assert.deepEqual(names, ['CLOUD_CODE_URL']);
+    calls.push({ action, sync, script: args.at(-1), envNames: Object.keys(options.env) });
     if (action === 'apply') assert.ok(journal()?.instanceId, 'record the baseline before writing');
     for (const [name, { expected, target }] of Object.entries(changes ?? {})) {
-      assert.ok(['CLOUD_CODE_URL', 'GOOGLE_GEMINI_BASE_URL', 'GEMINI_API_KEY', 'AICODE_ENDPOINT_URL'].includes(name));
+      assert.equal(name, 'CLOUD_CODE_URL');
       if (!isDeepStrictEqual(current[name] ?? absent, expected)) continue;
       if (target.existed) current[name] = target;
       else delete current[name];
@@ -458,14 +462,12 @@ test('Windows scopes the environment of every PowerShell process, including sync
   const allowed = ['SystemRoot', 'WINDIR', 'COMSPEC', 'PATH', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE',
     'HOME', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'PSModulePath', 'MAGPIE_AGY_BYOM_ENV_REQUEST'];
   assert.ok(calls.some(call => call.sync));
-  for (const { envNames, names } of calls) {
-    assert.ok(!names.includes('GOOGLE_GEMINI_BASE_URL'));
-    assert.ok(!names.includes('GEMINI_API_KEY'));
+  for (const { envNames } of calls) {
     assert.ok(!envNames.includes(secret));
     assert.ok(envNames.every(key => allowed.some(name => key.toUpperCase() === name.toUpperCase())));
   }
   calls.length = 0;
-  const env = { Path: 'path', SystemRoot: 'sys', PSModulePath: 'ps', GEMINI_API_KEY: 'private', GITHUB_TOKEN: 'private' };
+  const env = { Path: 'path', SystemRoot: 'sys', PSModulePath: 'ps', EXAMPLE_API_KEY: 'private', GITHUB_TOKEN: 'private' };
   await applyBridge({ ...options, env });
   await rollbackBridge({ ...options, env });
   for (const { envNames } of calls) {
@@ -473,81 +475,26 @@ test('Windows scopes the environment of every PowerShell process, including sync
   }
 });
 
-function legacyWindows(t) {
-  const fixture = mockWindows(t, {
-    CLOUD_CODE_URL: bridgeValue, GOOGLE_GEMINI_BASE_URL: bridgeValue, GEMINI_API_KEY: localKeyValue,
-  });
-  const entries = {
-    CLOUD_CODE_URL: { applied: bridgeValue.value, baseline: absent },
-    GOOGLE_GEMINI_BASE_URL: { applied: bridgeValue.value, baseline: stringValue('%ORIGIN%', 'REG_EXPAND_SZ') },
-    GEMINI_API_KEY: { applied: localKeyValue.value, baseline: absent },
-  };
-  mkdirSync(fixture.paths.bridgeDir, { recursive: true });
-  writeFileSync(fixture.paths.stateFile, JSON.stringify({ version: 1, windowsEnv: { instanceId: 'old', entries } }));
-  return fixture;
-}
-
-test('Windows migrates only legacy-owned Gemini values on either apply or rollback', async t => {
-  const original = { GOOGLE_GEMINI_BASE_URL: stringValue('%ORIGIN%', 'REG_EXPAND_SZ') };
-  for (const applyFirst of [true, false]) {
-    const { current, options, journal } = legacyWindows(t);
-    if (applyFirst) {
-      await applyBridge(options);
-      assert.deepEqual(current, { ...original, CLOUD_CODE_URL: bridgeValue });
-      assert.deepEqual(Object.keys(journal().entries), ['CLOUD_CODE_URL']);
-    }
-    await rollbackBridge(options);
-    assert.deepEqual(current, original);
-    assert.equal(journal(), undefined);
-  }
-  const { current, options } = legacyWindows(t);
-  current.GEMINI_API_KEY = stringValue('user-key');
-  current.GOOGLE_GEMINI_BASE_URL = stringValue('user-endpoint');
-  await applyBridge(options);
-  await applyBridge({ ...options, shellMode: 'off', skipHealthCheck: false });
-  assert.deepEqual(current, { GEMINI_API_KEY: stringValue('user-key'), GOOGLE_GEMINI_BASE_URL: stringValue('user-endpoint') });
-});
-
-test('Windows keeps the old baseline until all legacy Gemini restorations succeed', async t => {
-  const fixture = legacyWindows(t);
-  fixture.afterWrite = (action, name) => {
-    if (action === 'apply' && name === 'GOOGLE_GEMINI_BASE_URL') throw new Error('Interrupted migration');
-  };
-  await assert.rejects(applyBridge(fixture.options), /Windows user environment/);
-  assert.ok(fixture.journal().entries.GEMINI_API_KEY);
-  assert.deepEqual(fixture.current.GEMINI_API_KEY, localKeyValue);
-  fixture.afterWrite = undefined;
-  await rollbackBridge(fixture.options);
-  assert.deepEqual(fixture.current, { GOOGLE_GEMINI_BASE_URL: stringValue('%ORIGIN%', 'REG_EXPAND_SZ') });
-});
-
-test('Windows journals only CLOUD_CODE_URL and the exact obsolete AICode endpoint before changing them', async t => {
+test('Windows journals only CLOUD_CODE_URL and preserves its baseline across owner and port changes', async t => {
   const initial = {
     CLOUD_CODE_URL: stringValue('https://%PROFILE%/fixture "x" $(test)', 'REG_EXPAND_SZ'),
-    AICODE_ENDPOINT_URL: stringValue(agyByomEndpoint),
   };
   const { options, current, calls, paths, journal } = mockWindows(t, initial);
   await syncShellHookPreference(options);
   assert.deepEqual(current, { CLOUD_CODE_URL: bridgeValue });
   assert.equal(journal().instanceId, options.instanceId);
-  assert.deepEqual(journal().entries.CLOUD_CODE_URL.baseline, initial.CLOUD_CODE_URL);
-  assert.equal(journal().entries.GOOGLE_GEMINI_BASE_URL, undefined);
-  assert.equal(journal().entries.GEMINI_API_KEY, undefined);
-  assert.deepEqual(journal().entries.AICODE_ENDPOINT_URL.baseline, initial.AICODE_ENDPOINT_URL);
-  assert.equal(journal().entries.CLOUD_CODE_URL.applied, bridgeValue.value);
+  assert.deepEqual(journal().entries, { CLOUD_CODE_URL: { baseline: initial.CLOUD_CODE_URL, applied: bridgeValue.value } });
   assert.equal(paths.profilePath, null);
   for (const name of ['.profile', '.bash_profile', '.bash_login', '.zlogin']) assert.equal(existsSync(join(options.homeDir, name)), false);
   assert.equal(existsSync(paths.settingsPath), false);
   const next = { ...options, port: 4567, instanceId: '22222222-2222-4222-8222-222222222222' };
   await syncShellHookPreference(next);
   assert.equal(journal().instanceId, next.instanceId);
-  assert.equal(journal().entries.CLOUD_CODE_URL.previousApplied, undefined);
-  assert.deepEqual(journal().entries.CLOUD_CODE_URL.baseline, initial.CLOUD_CODE_URL);
-  assert.equal(journal().entries.GOOGLE_GEMINI_BASE_URL, undefined);
-  cleanupWindowsEnvSync(options); // Only the active instance owns the environment.
   const replacement = stringValue('http://127.0.0.1:4567');
+  assert.deepEqual(journal().entries, { CLOUD_CODE_URL: { baseline: initial.CLOUD_CODE_URL, applied: replacement.value } });
+  cleanupWindowsEnvSync(options); // Only the active instance owns the environment.
   assert.deepEqual(current, { CLOUD_CODE_URL: replacement });
-  await syncShellHookPreference({ ...next, autoConfigureShellHook: false });
+  await syncShellHookPreference({ ...next, shellMode: 'off' });
   assert.deepEqual(current, initial);
   assert.equal(journal(), undefined);
   for (const { script } of calls) assert.ok(!script.includes(initial.CLOUD_CODE_URL.value));
@@ -555,15 +502,17 @@ test('Windows journals only CLOUD_CODE_URL and the exact obsolete AICode endpoin
 
 test('Windows rollback removes only owned variables and respects changes by another tool', async t => {
   const external = stringValue('https://another.example.test');
-  const { options, current, journal } = mockWindows(t, { AICODE_ENDPOINT_URL: external });
+  const { options, current, journal } = mockWindows(t, { EXAMPLE_URL: external });
   await applyBridge(options);
-  assert.deepEqual(current, { AICODE_ENDPOINT_URL: external, CLOUD_CODE_URL: bridgeValue });
+  assert.deepEqual(current, { EXAMPLE_URL: external, CLOUD_CODE_URL: bridgeValue });
   current.CLOUD_CODE_URL = external;
+  await applyBridge({ ...options, port: 4567 });
+  assert.deepEqual(current, { EXAMPLE_URL: external, CLOUD_CODE_URL: external });
   await rollbackBridge(options);
-  assert.deepEqual(current, { AICODE_ENDPOINT_URL: external, CLOUD_CODE_URL: external });
+  assert.deepEqual(current, { EXAMPLE_URL: external, CLOUD_CODE_URL: external });
   assert.equal(journal(), undefined);
   await rollbackBridge(options);
-  assert.deepEqual(current, { AICODE_ENDPOINT_URL: external, CLOUD_CODE_URL: external });
+  assert.deepEqual(current, { EXAMPLE_URL: external, CLOUD_CODE_URL: external });
 });
 
 test('synchronous Windows cleanup restores the original values with their exact registry kinds', async t => {
@@ -595,15 +544,14 @@ test('a Windows host uses the bound port and restores the environment synchronou
 });
 
 test('Windows dry runs and pre-existing matching variables confer no ownership', async t => {
-  const initial = { CLOUD_CODE_URL: bridgeValue, GEMINI_API_KEY: stringValue('user-existing-key') };
+  const initial = { CLOUD_CODE_URL: bridgeValue, EXAMPLE_API_KEY: stringValue('user-existing-key') };
   const { options, current, journal, calls } = mockWindows(t, initial);
   await applyBridge({ ...options, dryRun: true });
   assert.deepEqual(calls, []);
   assert.equal(journal(), undefined);
   await syncShellHookPreference(options);
-  assert.ok(!Object.hasOwn(journal().entries, 'CLOUD_CODE_URL'));
-  assert.ok(!Object.hasOwn(journal().entries, 'GEMINI_API_KEY'));
-  assert.deepEqual(current.GEMINI_API_KEY, initial.GEMINI_API_KEY);
+  assert.deepEqual(journal().entries, {});
+  assert.deepEqual(current, initial);
   const count = calls.length;
   assert.equal((await rollbackBridge({ ...options, dryRun: true })).rolledBack, false);
   assert.equal(calls.length, count);
@@ -677,7 +625,7 @@ async function sandbox(t) {
   mkdirSync(dirname(paths.settingsPath), { recursive: true });
   writeFileSync(paths.profilePath, login);
   writeFileSync(paths.settingsPath, settingsText);
-  const existingBackups = [join(homeDir, '.agy-byom.bak'), `${paths.profilePath}.agy-byom.bak`, `${paths.settingsPath}.agy-byom.bak`];
+  const existingBackups = [join(homeDir, '.user.bak'), `${paths.profilePath}.user.bak`, `${paths.settingsPath}.user.bak`];
   for (const path of existingBackups) writeFileSync(path, 'original backup');
   const checkBackups = () => {
     for (const path of existingBackups) assert.equal(read(path), 'original backup');
@@ -704,16 +652,16 @@ async function sandbox(t) {
 }
 
 // Source only our generated hook, with no interactive shell, startup files or inherited credentials.
-async function resolveEnvironment({ homeDir, paths }, resolving = '1', aiCode = agyByomEndpoint, apiKey) {
+async function resolveEnvironment({ homeDir, paths }, resolving = '1', apiKey) {
   const { stdout } = await execute('sh', ['-c', `
     . "$1"
-    printf '%s\\n' "$CLOUD_CODE_URL" "$GOOGLE_GEMINI_BASE_URL" "\${AICODE_ENDPOINT_URL-unset}" "\${GEMINI_API_KEY-unset}"
+    printf '%s\\n' "$CLOUD_CODE_URL" "$EXAMPLE_URL" "\${EXAMPLE_API_KEY-unset}"
   `, 'test-hook', paths.envShFile], {
     cwd: homeDir, timeout: 3000,
     env: {
       HOME: homeDir, PATH: process.env.PATH, ANTIGRAVITY_RESOLVING_ENVIRONMENT: resolving,
-      CLOUD_CODE_URL: 'previous-cloud', GOOGLE_GEMINI_BASE_URL: 'previous-gemini', AICODE_ENDPOINT_URL: aiCode,
-      ...(apiKey !== undefined ? { GEMINI_API_KEY: apiKey } : {}),
+      CLOUD_CODE_URL: 'previous-cloud', EXAMPLE_URL: 'previous-url',
+      ...(apiKey !== undefined ? { EXAMPLE_API_KEY: apiKey } : {}),
     },
   });
   return stdout.slice(0, -1).split('\n');
@@ -724,7 +672,9 @@ test('doctor shares agent filtering, honors gateway overrides and skips its own 
   mkdirSync(paths.bridgeDir, { recursive: true });
   const gatewayUrl = 'http://localhost:4288';
   writeFileSync(paths.agentStateFile, JSON.stringify({
-    enabled: true, gatewayUrl, models: [{ id: 'a' }, { id: 'a' }, { id: 'b', context: 8000 }, { id: '../bad' }],
+    enabled: true, gatewayUrl, models: [
+      { id: 'a' }, { id: 'a' }, { id: 'b', context: 8000 }, { id: 'c', context: 0 }, { id: '../bad' },
+    ],
   }));
   const slots = JSON.stringify({ version: 1, slots: [
     { slotId: 'MODEL_PLACEHOLDER_M334', modelKey: '["a",""]', lastSeenAt: 1, retired: false },
@@ -742,7 +692,7 @@ test('doctor shares agent filtering, honors gateway overrides and skips its own 
       },
     });
     assert.equal(result.bridgeReachable, true);
-    assert.equal(result.agentState.modelCount, 1);
+    assert.equal(result.agentState.modelCount, 3);
     assert.equal(result.magpieReachable, calls.length === 1);
     assert.equal(result.slotsCount, 1);
     assert.equal(read(paths.slotsFile), slots);
@@ -766,7 +716,6 @@ test('doctor handles corrupt private records without disclosure and never needs 
   assert.deepEqual(result.agentState, { exists: true, connected: false, enabled: null, modelCount: 0 });
   assert.equal(result.slotsCount, null);
   assert.equal(result.signaturesCount, null);
-  assert.equal(result.magpieNativeTakeover, false);
   assert.doesNotMatch(JSON.stringify(result), /private-fixture/);
   await applyBridge(options);
   await rollbackBridge(options);
@@ -791,8 +740,7 @@ test('apply reuses a private profile backup and rollback preserves later edits',
   }
   assert.match(read(paths.envShFile), /ANTIGRAVITY_RESOLVING_ENVIRONMENT/);
   assert.match(read(paths.envShFile), /\/healthz/);
-  assert.match(read(paths.envShFile), /AICODE_ENDPOINT_URL/);
-  assert.doesNotMatch(read(paths.envShFile), /GOOGLE_GEMINI_BASE_URL|GEMINI_API_KEY/);
+  assert.ok(read(paths.envShFile).includes(`export CLOUD_CODE_URL="http://127.0.0.1:${options.port}"`));
   assert.match(read(paths.envShFile), /curl -q -fsS --max-time 0\.5 --noproxy '\*'/);
   checkBackups();
   const initialLogin = read(paths.profilePath);
@@ -814,20 +762,16 @@ test('apply reuses a private profile backup and rollback preserves later edits',
   checkBackups();
 });
 
-test('the login hook clears only the agy-byom AICode URL during a healthy, enabled Antigravity startup', {
+test('the app hook sets only CLOUD_CODE_URL during a healthy, enabled Antigravity startup', {
   skip: process.platform === 'win32' && 'requires a POSIX shell',
 }, async t => {
   const box = await sandbox(t);
   const { options, health, paths } = box;
   await applyBridge(options);
-  const untouched = ['previous-cloud', 'previous-gemini', agyByomEndpoint, 'unset'];
-  const active = [box.bridgeUrl, 'previous-gemini'];
+  const untouched = ['previous-cloud', 'previous-url', 'unset'];
   assert.deepEqual(await resolveEnvironment(box, '0'), untouched);
-  assert.deepEqual(await resolveEnvironment(box), [...active, 'unset', 'unset']);
-  assert.deepEqual(await resolveEnvironment(box, '1', agyByomEndpoint, 'user-custom-key'), [...active, 'unset', 'user-custom-key']);
-  for (const custom of ['https://aicode.googleapis.com', 'http://127.0.0.1:24181', `${agyByomEndpoint}/`]) {
-    assert.deepEqual(await resolveEnvironment(box, '1', custom), [...active, custom, 'unset']);
-  }
+  assert.deepEqual(await resolveEnvironment(box), [box.bridgeUrl, 'previous-url', 'unset']);
+  assert.deepEqual(await resolveEnvironment(box, '1', 'user-custom-key'), [box.bridgeUrl, 'previous-url', 'user-custom-key']);
   health.ok = false;
   assert.deepEqual(await resolveEnvironment(box), untouched);
   health.ok = true;
@@ -870,7 +814,7 @@ test('POSIX all, app and off move between both profiles without losing original 
     const sync = shellMode => syncShellHookPreference({ ...options, shellMode });
     const first = await sync('all');
     assert.equal(first.profileUpdated, true);
-    assert.equal(getStatus(options).shellMode, 'all');
+    assert.equal((await runDoctor(options)).shellMode, 'all');
     assert.equal((await sync('all')).backupDir, null);
     assert.doesNotMatch(read(box.paths.envShFile), /ANTIGRAVITY_RESOLVING_ENVIRONMENT/);
     for (const file of [loginFile, interactiveFile]) {
@@ -878,7 +822,7 @@ test('POSIX all, app and off move between both profiles without losing original 
       assert.ok(existsSync(join(first.backupDir, basename(file))));
       if (process.platform !== 'win32') {
         const shell = { homeDir, paths: { envShFile: file } };
-        assert.deepEqual(await resolveEnvironment(shell, '0'), [box.bridgeUrl, 'previous-gemini', 'unset', 'unset']);
+        assert.deepEqual(await resolveEnvironment(shell, '0'), [box.bridgeUrl, 'previous-url', 'unset']);
         health.service = 'wrong-service';
         assert.equal((await resolveEnvironment(shell, '0'))[0], 'previous-cloud');
         health.service = 'magpie-agy-byom';
@@ -886,13 +830,13 @@ test('POSIX all, app and off move between both profiles without losing original 
     }
     writeFileSync(interactiveFile, read(interactiveFile) + '# user edit\n');
     assert.equal((await sync('app')).profileUpdated, true);
-    assert.equal(getStatus(options).shellMode, 'app');
+    assert.equal((await runDoctor(options)).shellMode, 'app');
     assert.equal(read(interactiveFile), '# interactive\n# user edit\n');
     assert.equal(read(loginFile).split('# >>> magpie-agy-byom >>>').length, 2);
     if (process.platform !== 'win32') assert.equal((await resolveEnvironment(box, '0'))[0], 'previous-cloud');
     health.ok = false;
     assert.equal((await sync('off')).rolledBack, true);
-    assert.equal(getStatus(options).shellMode, 'off');
+    assert.equal((await runDoctor(options)).shellMode, 'off');
     assert.equal(read(loginFile), '# original login');
     assert.equal(read(interactiveFile), '# interactive\n# user edit\n');
     assert.ok(!existsSync(box.paths.enabledFile));
@@ -905,10 +849,7 @@ test('app to all keeps the original login backup, removes both old shell blocks 
   const { options, paths, homeDir } = await sandbox(t);
   const env = { SHELL: '/bin/bash' };
   const app = await applyBridge({ ...options, env });
-  // This is the shape of an older, login-only journal.
-  const saved = JSON.parse(read(paths.stateFile));
-  delete saved.shellMode;
-  writeFileSync(paths.stateFile, JSON.stringify(saved));
+  assert.equal(JSON.parse(read(paths.stateFile)).shellMode, 'app');
   const all = await applyBridge({ ...options, env, shellMode: 'all' });
   assert.equal(JSON.parse(read(paths.stateFile)).profile.baseline.dir, app.backupDir);
   assert.ok(all.backupDir);
@@ -951,13 +892,12 @@ test('two-profile installation rejects symlinks and concurrent edits without a p
   assert.equal(read(rc), '# concurrent edit');
 });
 
-test('doctor detects native ownership even with no models and rollback verifies the original profile snapshot', async t => {
+test('doctor detects an agent connection even with no models and rollback verifies the original profile snapshot', async t => {
   const { paths, options } = await sandbox(t);
   const before = await runDoctor(options);
   assert.equal(before.bridgeReachable, true);
   assert.equal(before.magpieReachable, true);
   assert.equal(before.modelCount, 2);
-  assert.equal(before.magpieNativeTakeover, false);
   assert.equal(before.enabled, false);
   assert.equal(before.profileHook, false);
   assert.ok(!existsSync(paths.bridgeDir));
@@ -966,13 +906,12 @@ test('doctor detects native ownership even with no models and rollback verifies 
   assert.equal(before.slotsCount, 0);
   assert.equal(before.signaturesCount, 0);
   mkdirSync(paths.bridgeDir, { recursive: true });
-  const native = JSON.stringify(connect());
-  writeFileSync(paths.agentStateFile, native);
+  const agentState = JSON.stringify(connect());
+  writeFileSync(paths.agentStateFile, agentState);
   const inode = statSync(paths.agentStateFile).ino;
   const { backupDir } = await applyBridge(options);
   await applyBridge(options);
   const after = await runDoctor(options);
-  assert.equal(after.magpieNativeTakeover, true);
   assert.deepEqual(after.agentState, { exists: true, connected: true, enabled: true, modelCount: 0 });
   assert.equal(after.enabled, true);
   assert.equal(after.profileHook, true);
@@ -988,10 +927,10 @@ test('doctor detects native ownership even with no models and rollback verifies 
   writeFileSync(backup, login);
   assert.equal((await restore()).profileRestored, true);
   assert.equal(read(paths.profilePath), login);
-  assert.equal(read(paths.agentStateFile), native);
+  assert.equal(read(paths.agentStateFile), agentState);
   assert.equal(statSync(paths.agentStateFile).ino, inode);
   writeFileSync(paths.agentStateFile, JSON.stringify({ enabled: false, models: [{ id: 'retired' }] }));
-  assert.deepEqual(getStatus(options).agentState, { exists: true, connected: false, enabled: false, modelCount: 0 });
+  assert.deepEqual((await runDoctor(options)).agentState, { exists: true, connected: false, enabled: false, modelCount: 0 });
 });
 
 test('dry runs, unhealthy endpoints and concurrent edits cannot commit a partial installation', async t => {

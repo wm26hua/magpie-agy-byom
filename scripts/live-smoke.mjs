@@ -163,7 +163,6 @@ async function main() {
     return;
   }
   const magpieUrl = values['magpie-url'];
-  check(new URL(magpieUrl).port !== '24180', 'Port 24180 is reserved for minhdevtry/agy-byom and excluded from smoke tests.');
   const official = createServer(mockOfficial);
   await listenLoopback(official, 0, host);
   try {

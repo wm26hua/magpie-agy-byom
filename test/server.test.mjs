@@ -219,7 +219,7 @@ for (const catalogStatus of [200, 503]) {
     await assertUnavailable(await request('/v1internal:streamGenerateContent?alt=sse', {
       request: { model: `models/${missing}`, ...prompt },
     }));
-    const count = { generateContentRequest: { model: `gemini-api://models/${missing}`, ...prompt } };
+    const count = { generateContentRequest: { model: `models/${missing}`, ...prompt } };
     await assertUnavailable(await request('/v1internal:countTokens', { request: count }));
     await assertUnavailable(await request('/v1internal:countTokens', count));
     assert.equal(official.length, 0);
@@ -235,7 +235,7 @@ test('expired Magpie keys and placeholders cannot send a prompt to Google or a r
   const slot = models[key].model;
   data[0] = { id: 'replacement' };
   for (const action of ['generateContent', 'streamGenerateContent', 'countTokens']) {
-    for (const model of [slot, key, `gemini-api://${id}`, `gemini-api://models/${id}@high`]) {
+    for (const model of [slot, key, `models/${slot}`, `models/${key}`]) {
       await assertUnavailable(await request(`/v1internal:${action}`, { model, request: prompt }));
     }
   }
@@ -243,12 +243,13 @@ test('expired Magpie keys and placeholders cannot send a prompt to Google or a r
   assert.ok(magpie.every(r => r.method === 'GET'));
 });
 
-test('native prefix collisions and unassigned slots preserve the original Google request', async t => {
+test('native URLs, prefix collisions and unassigned slots preserve the original Google request', async t => {
   const nativeSlot = 'MODEL_PLACEHOLDER_M334';
-  const officialModels = { models: { [highKey]: { model: nativeSlot } } };
+  const modelUrl = `provider://models/${id}`;
+  const officialModels = { models: { [highKey]: { model: nativeSlot, modelUrl } } };
   const { request, official, magpie } = await fixture(t, { officialModels });
   await (await request('/v1internal:fetchAvailableModels', {})).json();
-  for (const model of [highKey, `models/${highKey}`, nativeSlot, 'MODEL_PLACEHOLDER_M1650', 'gemini-new']) {
+  for (const model of [modelUrl, id, `models/${id}`, highKey, `models/${highKey}`, nativeSlot, 'MODEL_PLACEHOLDER_M1650', 'gemini-new']) {
     const body = JSON.stringify({ model, sessionId: 'fixture', request: prompt }, null, 2);
     const response = await request('/v1internal:generateContent', body);
     assert.equal(await response.text(), officialBody);
@@ -312,7 +313,7 @@ test('streaming flushes complete wrapped frames before upstream EOF, handles spl
   });
   let text = '';
   try {
-    const response = await request('/v1internal:streamGenerateContent?alt=sse', { model: highKey, request: prompt });
+    const response = await request('/v1internal:streamGenerateContent?alt=sse&key=fixture-key', { model: highKey, request: prompt });
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type'), /^text\/event-stream/);
     for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
@@ -345,24 +346,17 @@ test('Magpie errors retain Google error envelopes and HTTP status', async t => {
   assert.deepEqual(await response.json(), error);
 });
 
-test('direct Gemini generation, SSE and token counting stay raw and omit Google credentials', async t => {
+test('model endpoints outside v1internal return 404 without contacting either upstream', async t => {
   const { request, magpie, official } = await fixture(t);
-  for (const [effort, action, expected] of [
-    ['high', 'streamGenerateContent?alt=sse', frames.map(asEvent).join('')],
-    ['max', 'generateContent', answer],
-    ['high', 'countTokens', { totalTokens: 7 }],
-  ]) {
-    const url = `/v1beta/models/${id}@${effort}:${action}`;
-    const response = await request(`${url}${url.includes('?') ? '&' : '?'}key=fixture-key`, prompt);
-    assert.equal(response.status, 200);
-    if (typeof expected === 'string') assert.equal(await response.text(), expected);
-    else assert.deepEqual(await response.json(), expected);
-    const sent = magpie.at(-1);
-    assert.equal(sent.url, `/v1beta/models/${id}:${effort}:${action}`);
-    assert.deepEqual(JSON.parse(sent.body).contents, prompt.contents);
+  for (const root of ['/models', '/v1/models', '/v1beta/models']) {
+    assert.equal((await request(root)).status, 404);
+    for (const action of ['generateContent', 'streamGenerateContent', 'countTokens']) {
+      const response = await request(`${root}/${id}:${action}?key=fixture-key`, prompt);
+      assert.equal(response.status, 404);
+      assert.equal((await response.json()).error.status, 'NOT_FOUND');
+    }
   }
-  assert.equal(official.length, 0);
-  assertClean(magpie);
+  assert.equal(official.length + magpie.length, 0);
 });
 
 test('internal token counting accepts nested model IDs and returns the raw token count', async t => {
@@ -370,7 +364,7 @@ test('internal token counting accepts nested model IDs and returns the raw token
   const body = { model: `models/${id}@high`, sessionId: 'private', ...prompt };
   const nested = { generateContentRequest: body };
   for (const data of [{ project: 'fixture-project', request: body }, { request: nested }, nested]) {
-    const response = await request('/v1internal:countTokens', data);
+    const response = await request('/v1internal:countTokens?key=fixture-key', data);
     assert.deepEqual(await response.json(), { totalTokens: 7 });
     const sent = magpie.at(-1);
     assert.equal(sent.url, `/v1beta/models/${id}:high:countTokens`);
@@ -480,41 +474,34 @@ test('health and status expose diagnostics without request identities or upstrea
   assert.equal(magpie.length, 0);
 });
 
-test('direct APIs and the native picker share a live allowlist, including an empty or invalid state', async t => {
+test('generation and the picker share a live allowlist, including an empty or invalid state', async t => {
   const files = stateFiles(t);
   const { request, magpie, official } = await fixture(t, files);
   const setState = state => writeFileSync(files.agentStateFile, JSON.stringify(state));
-  const roots = ['/models', '/v1/models', '/v1beta/models'];
-  const list = async root => {
-    const res = await request(root);
-    assert.equal(res.status, 200);
-    const body = await res.json();
-    return root === '/v1/models' ? body.data.map(m => m.id) : body.models.map(m => m.name.slice(7));
-  };
-  setState({ enabled: true, models: [{ id: 'shared' }, { id, context: 8000 }] });
-  const picker = await (await request('/v1internal:fetchAvailableModels', {})).json();
-  assert.ok(picker.models['magpie/shared']);
-  assert.equal(picker.models[highKey], undefined);
-  for (const root of roots) {
-    assert.deepEqual(await list(root), ['shared']);
-    assert.equal((await request(`${root}/shared:countTokens`, prompt)).status, 200);
-    await assertUnavailable(await request(`${root}/${id}:generateContent`, prompt));
-    await assertUnavailable(await request(`${root}/shared@high:streamGenerateContent`, prompt));
+  const pick = async () => (await request('/v1internal:fetchAvailableModels', {})).json();
+  const key = 'magpie/shared';
+  setState({ enabled: true, models: [{ id: 'shared', context: 8000, output: 6000 }] });
+  const picker = await pick();
+  assert.deepEqual(Object.keys(picker.models), [...Object.keys(native.models), key]);
+  assert.equal(picker.models[key].maxTokens, 8000);
+  assert.equal(picker.models[key].maxOutputTokens, 6000);
+  const slot = picker.models[key].model;
+  for (const model of [key, `models/${key}`, slot]) {
+    const count = await request('/v1internal:countTokens', { model, request: prompt });
+    assert.deepEqual(await count.json(), { totalTokens: 7 });
   }
-  assert.equal(magpie.length, 3);
-  magpie.length = 0;
+  await assertUnavailable(await request('/v1internal:generateContent', { model: `magpie/${id}`, request: prompt }));
+  await assertUnavailable(await request('/v1internal:streamGenerateContent', { model: `${key}-high`, request: prompt }));
   for (const state of [{ enabled: true, models: [] }, { enabled: false, models: [{ id }] }, { enabled: true, models: {} }]) {
     setState(state);
-    for (const root of roots) {
-      assert.deepEqual(await list(root), []);
-      await assertUnavailable(await request(root, prompt));
-      await assertUnavailable(await request(`${root}/shared:generateContent`, prompt));
-      await assertUnavailable(await request(`${root}/${id}:countTokens`, prompt));
-    }
-    await assertUnavailable(await request('/v1internal:generateContent', { model: 'magpie/shared', request: prompt }));
+    await assertUnavailable(await request('/v1internal:generateContent', { model: key, request: prompt }));
+    await assertUnavailable(await request('/v1internal:streamGenerateContent', { model: slot, request: prompt }));
+    await assertUnavailable(await request('/v1internal:countTokens', { model: `magpie/${id}`, request: prompt }));
+    assert.deepEqual(await pick(), native);
   }
-  assert.equal(magpie.length, 0);
-  assert.deepEqual(official.map(r => r.url), ['/v1internal:fetchAvailableModels']);
+  assert.deepEqual(magpie.map(r => r.url), Array(3).fill('/v1beta/models/shared:countTokens'));
+  assert.deepEqual(official.map(r => r.url), Array(4).fill('/v1internal:fetchAvailableModels'));
+  assertClean(magpie);
 });
 
 test('discovery-only smoke targets the specified gateway and never generates on a native name collision', async t => {
@@ -537,19 +524,19 @@ test('discovery-only smoke targets the specified gateway and never generates on 
   assert.equal(agent.requests.length, 0);
 });
 
-test('direct models expose a usable picker alias when a native model owns the short ID', async t => {
+test('a native short ID and the matching Magpie picker key reach different upstreams', async t => {
   const { request, official, magpie } = await fixture(t, { data: [{ id: 'gemini-flash' }] });
   const picker = await (await request('/v1internal:fetchAvailableModels', {})).json();
-  const alias = 'magpie/gemini-flash';
-  assert.equal(picker.models[alias].modelUrl, undefined);
-  for (const root of ['/models', '/v1/models', '/v1beta/models']) {
-    const list = await (await request(root)).json();
-    assert.equal(root === '/v1/models' ? list.data[0].id : list.models[0].name, root === '/v1/models' ? alias : `models/${alias}`);
-    assert.deepEqual(await (await request(`${root}/${alias}:countTokens`, prompt)).json(), { totalTokens: 7 });
-    await assertUnavailable(await request(`${root}/gemini-flash:countTokens`, prompt));
+  const key = 'magpie/gemini-flash';
+  assert.equal(picker.models[key].modelUrl, undefined);
+  const count = model => request('/v1internal:countTokens', { model, request: prompt });
+  for (const model of [key, picker.models[key].model]) {
+    assert.deepEqual(await (await count(model)).json(), { totalTokens: 7 });
   }
-  assert.equal(magpie.filter(r => r.url.endsWith('gemini-flash:countTokens')).length, 3);
-  assert.equal(official.length, 1);
+  assert.equal(await (await count('gemini-flash')).text(), officialBody);
+  assert.deepEqual(magpie.map(r => r.url), ['/v1/models', '/v1beta/models/gemini-flash:countTokens', '/v1beta/models/gemini-flash:countTokens']);
+  assert.deepEqual(official.map(r => r.url), ['/v1internal:fetchAvailableModels', '/v1internal:countTokens']);
+  assertClean(magpie);
 });
 
 test('literal effort-like IDs cannot borrow another model’s tool signature or route', async t => {
@@ -560,34 +547,35 @@ test('literal effort-like IDs cannot borrow another model’s tool signature or 
   const history = { contents: [(await first.json()).response.candidates[0].content] };
   for (const { id } of data.slice(1)) {
     const path = `/v1beta/models/${id.split('/').map(encodeURIComponent).join('/')}:countTokens`;
-    const count = await request('/v1internal:countTokens', { model: id, request: history, sessionId });
-    assert.equal(count.status, 200);
-    assert.equal(magpie.at(-1).url, path);
-    assert.equal(JSON.parse(magpie.at(-1).body).contents[0].parts[0].thoughtSignature, undefined);
-    assert.equal((await request(`/models/${id}:countTokens`, prompt)).status, 200);
-    assert.equal(magpie.at(-1).url, path);
+    for (const model of [id, `magpie/${id}`]) {
+      const count = await request('/v1internal:countTokens', { model, request: history, sessionId });
+      assert.equal(count.status, 200);
+      assert.equal(magpie.at(-1).url, path);
+      assert.equal(JSON.parse(magpie.at(-1).body).contents[0].parts[0].thoughtSignature, undefined);
+    }
   }
 });
 
-test('standalone direct routes require discovery and recheck expired models before sending a prompt', async t => {
-  const data = [{ id }];
-  const { request, magpie, official } = await fixture(t, { data, catalogCacheTtlMs: 0 });
-  const response = await request('/models');
-  assert.equal((await response.json()).models[0].name, `models/${id}`);
-  data.length = 0;
-  await assertUnavailable(await request(`/v1beta/models/${id}:generateContent`, prompt));
-  assert.deepEqual(magpie.map(r => r.method), ['GET', 'GET']);
-  assert.equal(official.length, 0);
+test('only exact native model URLs may reach Google, and other URLs cannot select a Magpie model', async t => {
+  const modelUrl = 'provider://models/native';
+  const officialModels = { models: { native: { modelUrl } } };
+  const { request, magpie, official } = await fixture(t, { officialModels });
+  await (await request('/v1internal:fetchAvailableModels', {})).json();
+  for (const model of [`provider://${id}@high`, `provider://models/${id}`, 'provider://native']) {
+    await assertUnavailable(await request('/v1internal:generateContent', { model, request: prompt }));
+    await assertUnavailable(await request('/v1internal:countTokens', { model: modelUrl, request: { model, ...prompt } }));
+  }
+  assert.deepEqual(magpie.map(r => r.method), ['GET']);
+  assert.deepEqual(official.map(r => r.url), ['/v1internal:fetchAvailableModels']);
 });
 
-test('retired slots and wire aliases fail closed across restarts, even before the picker is opened', async t => {
+test('retired slots and picker keys fail closed across restarts, even before the picker is opened', async t => {
   const files = stateFiles(t);
   const select = models => writeFileSync(files.agentStateFile, JSON.stringify({ enabled: true, models }));
   select([{ id, efforts: ['high'] }]);
   const first = await fixture(t, files);
   const { models } = await (await first.request('/v1internal:fetchAvailableModels', {})).json();
   const { model: slot } = models[highKey];
-  const legacyUrl = `gemini-api://${id}@high`;
   assert.equal((await (await first.request('/status')).json()).slotsCount, 1);
   await first.bridge.stop();
 
@@ -600,17 +588,18 @@ test('retired slots and wire aliases fail closed across restarts, even before th
   await second.bridge.stop();
 
   const { request, official, magpie } = await fixture(t, files);
-  for (const model of [slot, `models/${slot}`, highKey, legacyUrl, `gemini-api://models/${id}`]) {
+  for (const model of [slot, `models/${slot}`, highKey, `models/${highKey}`]) {
     for (const action of ['generateContent', 'streamGenerateContent', 'countTokens']) {
       await assertUnavailable(await request(`/v1internal:${action}`, { request: { generateContentRequest: { model, ...prompt } } }));
     }
-    await assertUnavailable(await request(`/models/${encodeURIComponent(model)}:generateContent`, prompt));
   }
   // An outer model must not bypass the nested ID's authorization.
   for (const model of ['gemini-flash', 'magpie/replacement']) {
-    const generateContentRequest = { model: legacyUrl, ...prompt };
-    await assertUnavailable(await request('/v1internal:generateContent', { model, request: { generateContentRequest } }));
-    await assertUnavailable(await request('/v1internal:generateContent', { model, request: prompt, generateContentRequest }));
+    for (const nested of [slot, highKey]) {
+      const generateContentRequest = { model: nested, ...prompt };
+      await assertUnavailable(await request('/v1internal:generateContent', { model, request: { generateContentRequest } }));
+      await assertUnavailable(await request('/v1internal:generateContent', { model, request: prompt, generateContentRequest }));
+    }
   }
   assert.equal(official.length + magpie.length, 0);
   const picker = await (await request('/v1internal:fetchAvailableModels', {})).json();
@@ -674,9 +663,10 @@ test('gateway overrides follow the agent and reject the bridge and Google ports 
   const other = await mock(t, (_, res) => res.end('{"totalTokens":42}'));
   const use = gatewayUrl => writeFileSync(files.agentStateFile, JSON.stringify({ enabled: true, gatewayUrl, models: [{ id }] }));
   const count = () => request('/v1internal:countTokens', { model: `magpie/${id}`, request: prompt });
+  const nested = () => request('/v1internal:countTokens', { generateContentRequest: { model: `models/magpie/${id}`, ...prompt } });
   use(other.url);
   assert.deepEqual(await (await count()).json(), { totalTokens: 42 });
-  assert.equal((await request(`/models/${id}:countTokens`, prompt)).status, 200);
+  assert.deepEqual(await (await nested()).json(), { totalTokens: 42 });
   assertClean(other.requests);
   const status = await (await request('/status')).json();
   assert.equal(status.shellMode, 'all');
@@ -689,7 +679,7 @@ test('gateway overrides follow the agent and reject the bridge and Google ports 
   for (const gateway of [`http://localhost:${new URL(base).port}`, `http://[::1]:${new URL(officialUrl).port}`, 'https://example.test']) {
     use(gateway);
     await assertUnavailable(await count());
-    await assertUnavailable(await request(`/models/${id}:countTokens`, prompt));
+    await assertUnavailable(await nested());
   }
   assert.equal(other.requests.length, 2);
   assert.equal(magpie.length + official.length, 0);
@@ -720,7 +710,7 @@ for (const action of ['generateContent', 'streamGenerateContent']) {
     const result = { functionResponse: { id: 'c1', name: 'lookup', response: { value: 3 } } };
     const history = { contents: [maskedAnswer.candidates[0].content, { role: 'user', parts: [result] }] };
     for (const [model, session, signature] of [
-      [`gemini-api://${id}@low`, sessionId, call.thoughtSignature],
+      [`magpie/${id}-low`, sessionId, call.thoughtSignature],
       ['magpie/other', sessionId, undefined], [highKey, 'different', undefined], [highKey, null, undefined],
     ]) {
       const response = await request(`/v1internal:${action}`, { model, request: { sessionId: session, ...history } });
@@ -781,20 +771,17 @@ test('Go preserves Google wire bytes, merges only decodable pickers, and closes 
   const cancelled = Promise.withResolvers();
   const waiting = Promise.withResolvers();
   const google = await mock(t, async ({ url }, res) => {
-    if (url.endsWith(':waitForHeaders')) return;
     if (url.includes(':streamGenerateContent')) {
       res.setHeader('content-type', 'text/event-stream');
       if (url.endsWith('cancel')) {
         res.once('close', cancelled.resolve);
         return res.write(officialStream);
       }
-      if (url.endsWith('stall')) return res.write(officialStream);
       if (url.endsWith('drain')) return waiting.resolve(res);
-      for (let i = 0; i < 6; i++) {
-        res.write(officialStream);
-        await delay(70);
-      }
-      return res.end();
+      await delay(350);
+      res.write(officialStream);
+      await delay(350);
+      return res.end(officialStream);
     }
     res.setHeader('content-encoding', encoding);
     res.setHeader('content-length', encoded.length);
@@ -803,7 +790,7 @@ test('Go preserves Google wire bytes, merges only decodable pickers, and closes 
   });
   let child;
   const { base, bridge, request, magpie } = await fixture(t, {
-    officialUrl: google.url, goHelperPath, googleTransport: 'auto', requestTimeoutMs: 300,
+    officialUrl: google.url, goHelperPath, googleTransport: 'auto',
     spawnImpl(...args) { child = spawn(...args); return child; },
   });
   const original = ' { "metadata" : {"test":true} }\n';
@@ -854,12 +841,8 @@ test('Go preserves Google wire bytes, merges only decodable pickers, and closes 
   }
   assert.deepEqual(await (await request('/v1internal:countTokens', { model: highKey, request: prompt })).json(), { totalTokens: 7 });
   assertClean(magpie);
-  const timeout = await request('/v1internal:waitForHeaders', {});
-  assert.equal(timeout.status, 504);
-  assert.equal((await timeout.json()).error.status, 'DEADLINE_EXCEEDED');
   const stream = tag => request(`/v1internal:streamGenerateContent?alt=sse&case=${tag}`, { model: 'gemini-pro', request: prompt });
-  assert.equal(await (await stream('active')).text(), officialStream.repeat(6));
-  await assert.rejects((await stream('stall')).text());
+  assert.equal(await (await stream('paused')).text(), officialStream.repeat(2));
   const live = await stream('cancel');
   await live.body.cancel();
   await cancelled.promise;
@@ -878,7 +861,7 @@ test('both relays strip response metadata and hop headers while Google cookies r
   for (const [path, model, google] of [
     ['/v1internal:loadCodeAssist', 'native', true], ['/v1internal:fetchAvailableModels', 'native', true],
     ['/v1internal:streamGenerateContent', 'gemini-pro', true], ['/v1internal:streamGenerateContent', highKey],
-    ['/v1internal:generateContent', highKey], ['/v1internal:countTokens', highKey], [`/models/${id}:generateContent`, id],
+    ['/v1internal:generateContent', highKey], ['/v1internal:countTokens', highKey],
   ]) {
     const response = await request(path, { model, request: prompt });
     assert.equal(response.status, 200);
@@ -889,7 +872,7 @@ test('both relays strip response metadata and hop headers while Google cookies r
   }
 });
 
-test('POST rejects cross-site browser requests on both routes before contacting any upstream', async t => {
+test('POST rejects cross-site browser requests before contacting any upstream', async t => {
   const { base, official, magpie } = await fixture(t);
   // Node fetch sets Sec-Fetch-Mode itself. Exercise the browser header combinations on the wire.
   const status = (path, headers) => new Promise((resolve, reject) => {
@@ -900,7 +883,7 @@ test('POST rejects cross-site browser requests on both routes before contacting 
     req.once('error', reject);
     req.end('{}');
   });
-  for (const path of ['/v1internal:loadCodeAssist', `/models/${id}:generateContent`]) {
+  for (const path of ['/v1internal:loadCodeAssist', '/v1internal:generateContent']) {
     for (const headers of [
       { 'sec-fetch-site': 'cross-site' }, { 'sec-fetch-site': 'same-site', origin: base },
       { 'sec-fetch-mode': 'no-cors' }, { 'sec-fetch-mode': 'navigate' },
@@ -913,40 +896,66 @@ test('POST rejects cross-site browser requests on both routes before contacting 
   assert.equal(await status('/v1internal:loadCodeAssist', { 'sec-fetch-site': 'same-origin', 'sec-fetch-mode': 'cors', origin: base }), 200);
 });
 
-test('activity extends the idle deadline for wrapped SSE, direct Gemini and raw Google streams', async t => {
+test('wrapped Magpie and raw Google streams tolerate delayed headers and silent gaps', async t => {
   const frame = asEvent(frames[0]);
   async function stream(res) {
-    for (let i = 0; i < 6; i++) {
-      res.write(frame);
-      await delay(70);
-    }
-    res.end();
+    await delay(350);
+    res.write(frame);
+    await delay(350);
+    res.end(frame);
   }
-  const { request } = await fixture(t, { stream, nativeStream: stream, requestTimeoutMs: 250 });
+  const { bridge, request } = await fixture(t, { stream, nativeStream: stream });
+  assert.equal(bridge.server.requestTimeout, 0);
+  assert.equal(bridge.server.timeout, 0);
+  assert.equal(bridge.catalog.timeoutMs, 5000);
   await Promise.all([
-    ['/v1internal:streamGenerateContent', highKey, asEvent({ response: frames[0] })],
-    ['/v1internal:streamGenerateContent', 'gemini-flash', frame],
-    [`/models/${id}:streamGenerateContent`, id, frame],
-  ].map(async ([path, model, expected]) => {
-    const response = await request(path, { model, request: prompt });
+    [highKey, asEvent({ response: frames[0] })],
+    ['gemini-flash', frame],
+  ].map(async ([model, expected]) => {
+    const response = await request('/v1internal:streamGenerateContent', { model, request: prompt });
     assert.equal(response.status, 200);
-    assert.equal(await response.text(), expected.repeat(6));
+    assert.equal(await response.text(), expected.repeat(2));
   }));
 });
 
-test('a header timeout returns a sanitized 504 and a stalled stream is aborted mid-response', async t => {
+test('an upstream timeout is reported as a sanitized 504', async t => {
   const { request } = await fixture(t, {
-    requestTimeoutMs: 200,
-    generate() {},
-    stream(res) { res.write(asEvent(frames[0])); },
+    async fetchImpl() { throw Object.assign(new Error('fixture-private'), { code: 'TIMEOUT' }); },
+  });
+  const response = await request('/v1internal:loadCodeAssist', {});
+  assert.equal(response.status, 504);
+  assert.deepEqual(await response.json(), {
+    error: { code: 504, status: 'DEADLINE_EXCEEDED', message: 'Upstream request timed out' },
+  });
+});
+
+test('client disconnect cancels Magpie before headers and during a silent stream', { timeout: 3500 }, async t => {
+  const started = Promise.withResolvers();
+  const cancelled = Promise.withResolvers();
+  const streamClosed = Promise.withResolvers();
+  const { base, request } = await fixture(t, {
+    generate(res) {
+      res.once('close', cancelled.resolve);
+      started.resolve();
+    },
+    stream(res) {
+      res.once('close', streamClosed.resolve);
+      res.write(asEvent(frames[0]));
+    },
   });
   const body = { model: highKey, request: prompt };
-  const waiting = await request('/v1internal:generateContent', body);
-  assert.equal(waiting.status, 504);
-  assert.equal((await waiting.json()).error.status, 'DEADLINE_EXCEEDED');
-  const stalled = await request('/v1internal:streamGenerateContent', body);
-  assert.equal(stalled.status, 200);
-  await assert.rejects(stalled.text());
+  const controller = new AbortController();
+  const pending = fetch(`${base}/v1internal:generateContent`, {
+    method: 'POST', body: JSON.stringify(body), signal: controller.signal,
+  });
+  await started.promise;
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  await cancelled.promise;
+  const stream = await request('/v1internal:streamGenerateContent', body);
+  assert.equal(stream.status, 200);
+  await stream.body.cancel();
+  await streamClosed.promise;
 });
 
 test('concurrent starts share one helper and a stop during bind leaves nothing running', { timeout: 5000 }, async t => {

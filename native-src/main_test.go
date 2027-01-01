@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -285,7 +286,43 @@ func TestCreditWindowAndCancel(t *testing.T) {
 	}
 }
 
-func TestIdleTimeoutResets(t *testing.T) {
+// A local RoundTripper lets synctest advance the clock without network I/O.
+type pausedUpstream struct{}
+
+func (pausedUpstream) RoundTrip(req *http.Request) (*http.Response, error) {
+	time.Sleep(time.Hour)
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	body, writer := io.Pipe()
+	go func() {
+		defer writer.Close()
+		io.WriteString(writer, "first")
+		time.Sleep(time.Hour)
+		io.WriteString(writer, "second")
+	}()
+	return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+}
+
+func TestNonpositiveTimeoutAllowsLongHeaderAndStreamPauses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &session{t: t, frames: make(chan reply, 4)}
+		b := bridge{base: "http://localhost", client: &http.Client{Transport: pausedUpstream{}}, output: json.NewEncoder(s)}
+		for _, timeout := range []int32{0, -1} {
+			b.start(t.Context(), command{ID: 1, Path: "/", TimeoutMs: timeout})
+			b.wg.Wait()
+			s.next("res", 1)
+			for _, want := range []string{"first", "second"} {
+				if got := string(s.next("data", 1).Chunk); got != want {
+					t.Fatalf("timeout %d: got %q, want %q", timeout, got, want)
+				}
+			}
+			s.next("end", 1)
+		}
+	})
+}
+
+func TestExplicitIdleTimeoutResets(t *testing.T) {
 	s := startSession(t, func(w http.ResponseWriter, r *http.Request) {
 		w.(http.Flusher).Flush()
 		for range 3 {

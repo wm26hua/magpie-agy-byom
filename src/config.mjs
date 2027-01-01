@@ -12,11 +12,9 @@ export const DEFAULT_CONFIG = Object.freeze({
   officialUrl: 'https://daily-cloudcode-pa.googleapis.com',
   modelPrefix: 'magpie/',
   catalogCacheTtlMs: 15_000,
-  requestTimeoutMs: 120_000,
   drainTimeoutMs: 15_000,
   shellMode: 'app',
   googleTransport: 'auto',
-  autoConfigureShellHook: true,
   thoughtSignatureStore: true,
 });
 
@@ -44,15 +42,9 @@ export function scopedPowerShellEnv(env, extra) {
   return { ...Object.fromEntries(safe), ...extra };
 }
 
-export function resolveShellMode({ shellMode, autoConfigureShellHook } = {}) {
-  if (shellMode !== undefined) {
-    if (!isShellMode(shellMode)) throw new TypeError('shellMode must be app, all or off.');
-    return shellMode;
-  }
-  if (autoConfigureShellHook !== undefined && typeof autoConfigureShellHook !== 'boolean') {
-    throw new TypeError('autoConfigureShellHook must be a boolean.');
-  }
-  return autoConfigureShellHook === false ? 'off' : DEFAULT_CONFIG.shellMode;
+export function resolveShellMode(shellMode = DEFAULT_CONFIG.shellMode) {
+  if (!isShellMode(shellMode)) throw new TypeError('shellMode must be app, all or off.');
+  return shellMode;
 }
 
 export function isLoopback(host) {
@@ -96,14 +88,8 @@ export function parseMagpiePluginOptions(raw) {
   if (valid(raw.gatewayPort, 1024, 65535) && raw.gatewayPort !== DEFAULT_CONFIG.port) {
     allowed.magpieUrl = `http://127.0.0.1:${raw.gatewayPort}`;
   }
-  if (valid(raw.requestTimeoutMs, 5000, 600_000)) allowed.requestTimeoutMs = raw.requestTimeoutMs;
   if (valid(raw.catalogCacheTtlMs, 1000, 300_000)) allowed.catalogCacheTtlMs = raw.catalogCacheTtlMs;
-  if (isShellMode(raw.shellMode)) {
-    allowed.shellMode = raw.shellMode;
-    allowed.autoConfigureShellHook = raw.shellMode !== 'off';
-  } else if (typeof raw.autoConfigureShellHook === 'boolean') {
-    allowed.autoConfigureShellHook = raw.autoConfigureShellHook;
-  }
+  if (isShellMode(raw.shellMode)) allowed.shellMode = raw.shellMode;
   if (isGoogleTransport(raw.googleTransport)) allowed.googleTransport = raw.googleTransport;
   if (typeof raw.thoughtSignatureStore === 'boolean') allowed.thoughtSignatureStore = raw.thoughtSignatureStore;
   return allowed;
@@ -134,10 +120,9 @@ export function loadConfig(overrides = {}, env = process.env, pluginOptions = {}
   if (typeof modelPrefix !== 'string' || !modelPrefix.trim()) throw new Error('Invalid modelPrefix');
   const port = integer('port', overrides.port ?? env.MAGPIE_AGY_BYOM_PORT ?? defaults.port, 0, 65535);
   const magpieUrl = baseUrl('magpieUrl', overrides.magpieUrl ?? env.MAGPIE_URL ??
-    options.magpieUrl ?? pluginOptions?.magpieUrl ?? defaults.magpieUrl);
+    pluginOptions?.magpieUrl ?? defaults.magpieUrl);
   const officialUrl = baseUrl('officialUrl', overrides.officialUrl ?? env.OFFICIAL_CLOUD_CODE_URL ?? defaults.officialUrl);
-  const shellMode = resolveShellMode(overrides.shellMode !== undefined || overrides.autoConfigureShellHook !== undefined
-    ? overrides : options);
+  const shellMode = resolveShellMode(overrides.shellMode === undefined ? options.shellMode : overrides.shellMode);
   const thoughtSignatureStore = overrides.thoughtSignatureStore ?? options.thoughtSignatureStore ?? defaults.thoughtSignatureStore;
   if (typeof thoughtSignatureStore !== 'boolean') throw new TypeError('thoughtSignatureStore must be a boolean.');
   const googleTransport = overrides.googleTransport ?? env.MAGPIE_AGY_BYOM_GOOGLE_TRANSPORT ??
@@ -152,12 +137,9 @@ export function loadConfig(overrides = {}, env = process.env, pluginOptions = {}
     modelPrefix,
     catalogCacheTtlMs: integer('catalogCacheTtlMs',
       overrides.catalogCacheTtlMs ?? options.catalogCacheTtlMs ?? defaults.catalogCacheTtlMs, 0, 2 ** 31 - 1),
-    requestTimeoutMs: integer('requestTimeoutMs',
-      overrides.requestTimeoutMs ?? options.requestTimeoutMs ?? defaults.requestTimeoutMs, 1, 2 ** 31 - 1),
     drainTimeoutMs: integer('drainTimeoutMs',
       overrides.drainTimeoutMs ?? env.MAGPIE_AGY_BYOM_DRAIN_TIMEOUT_MS ?? defaults.drainTimeoutMs, 500, 60_000),
     shellMode,
-    autoConfigureShellHook: shellMode !== 'off',
     thoughtSignatureStore,
     googleTransport,
     goHelperPath: overrides.goHelperPath ?? env.MAGPIE_AGY_BYOM_GO_HELPER,

@@ -22,9 +22,9 @@ flowchart LR
 
 ## Magpie 插件与宿主生命周期
 
-[插件清单](./package.json)声明主模块、智能体、设置面板和六项选项。[主模块](./plugin/host.js)只导出一个默认函数，按 [Magpie 的宿主约定](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.js#L1861-L1875)启动后返回空钩子对象。[宿主运行时](./src/host-runtime.mjs)按进程复用启动 Promise，成功绑定端口后再同步启动环境。配置环境失败时只输出固定警告，服务继续运行。
+[插件清单](./package.json)声明主模块、智能体、设置面板和五项配置。[主模块](./plugin/host.js)只导出一个默认函数，按 [Magpie 的宿主约定](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.js#L1861-L1875)启动后返回空钩子对象。[宿主运行时](./src/host-runtime.mjs)按进程复用启动 Promise，成功绑定端口后再同步启动环境。配置环境失败时只输出固定警告，服务继续运行。
 
-[设置面板](./plugin/ui/settings.html)通过 [Magpie 页面接口](./plugin/ui/settings.js)保存网关端口、响应与流空闲超时、目录缓存时间、`shellMode`、`googleTransport` 及 `thoughtSignatureStore`，也可复制状态页地址。面板以中文为默认语言，支持英文，遵守[宿主沙箱限制](https://github.com/yetone/magpie/blob/v0.1.6571/internal/gui/pluginpage.go#L247-L273)。[选项解析器](./src/config.mjs)在合并默认值前解析旧配置。显式模式优先，旧版 `autoConfigureShellHook: false` 对应 `off`。插件选项无法改变监听地址、状态目录或接收 Google 凭据的服务器。
+[设置面板](./plugin/ui/settings.html)通过 [Magpie 页面接口](./plugin/ui/settings.js)保存网关端口、目录缓存时间、`shellMode`、`googleTransport` 及 `thoughtSignatureStore`，也可复制状态页地址。面板以中文为默认语言，支持英文，遵守[宿主沙箱限制](https://github.com/yetone/magpie/blob/v0.1.6571/internal/gui/pluginpage.go#L247-L273)。[选项解析器](./src/config.mjs)只接受 `app`、`all` 和 `off` 三种 `shellMode` 值，默认为 `app`。插件选项无法改变监听地址、状态目录或接收 Google 凭据的服务器。
 
 - **重载**　[Magpie 可能等待旧宿主完成调用](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.go#L1012-L1080)。新宿主遇到 `EADDRINUSE` 后立即交还控制权，后台重试从 25 毫秒起逐次翻倍，上限 1 秒，覆盖约 10 分钟的交接期。新宿主在端口绑定成功后才读取槽位和签名。旧宿主释放端口前停止写入两类缓存，避免迟到的响应覆盖新记录。
 - **退出**　标准输入结束、关闭或收到 `SIGINT`、`SIGTERM` 时取消重试。绑定成功的 Windows 宿主先同步恢复自己管理的环境，再释放端口。`stop()` 停止接收新连接，等待已有请求结束，超过 `drainTimeoutMs` 后强制关闭剩余连接。默认 15 秒，可通过 `MAGPIE_AGY_BYOM_DRAIN_TIMEOUT_MS` 设置为 500 至 60,000 毫秒。请求处理结束或达到时限后，再关闭 Go 子进程并等待它退出。外部强制结束进程会中断等待。
@@ -38,19 +38,19 @@ flowchart LR
   "enabled": true,
   "gatewayUrl": "http://127.0.0.1:3425",
   "models": [
-    { "id": "provider/demo", "name": "Demo", "context": 16384, "output": 65536, "images": true, "efforts": ["low", "high"] }
+    { "id": "provider/demo", "name": "Demo", "context": 12000, "output": 9000, "images": true, "efforts": ["low", "high"] }
   ]
 }
 ```
 
-[模型目录](./src/catalog.mjs)按文件时间、大小和标识检查状态变更，智能体授权不受网关缓存有效期限制。选择器、Cloud Code 三种模型操作和 Gemini 直连路由共用这份目录。
+[模型目录](./src/catalog.mjs)按文件时间、大小和标识检查状态变更，智能体授权不受网关缓存有效期限制。模型选择器和 Cloud Code 的生成、流式生成、令牌计数请求共用这份目录。
 
 | 状态 | 模型来源 |
 | --- | --- |
 | 已连接 | 只允许 `models` 中通过校验的模型，空数组表示零个 |
 | 已禁用、格式无效或不可读 | 零个 Magpie 模型，保留原生 Google 路由 |
 | 文件缺失，插件宿主 | 零个 Magpie 模型，等待连接。宿主固定使用 `allowGatewayFallback: false` |
-| 文件缺失，独立运行 | 查询网关 `/v1/models`，失败再尝试 `/v1beta/models`。并发刷新复用请求，默认缓存 15 秒 |
+| 文件缺失，独立运行 | 查询网关 `/v1/models`，失败再尝试 `/v1beta/models`。两次查询共用 5 秒的超时时间。并发刷新复用请求，默认缓存 15 秒 |
 
 智能体的 `gatewayUrl` 仅接受 `http://127.0.0.1`、`http://localhost` 或 `http://[::1]` 及可选端口，未指定时使用配置中的网关。[本机服务](./src/server.mjs)在发送前再次检查路由和实际端口，拒绝本机监听端口及回环 Cloud Code 端口，包含不同主机名表示的同一端口。不会跟随上游重定向。
 
@@ -66,8 +66,7 @@ flowchart LR
 | `POST /v1internal:fetchAvailableModels` | 先请求 Google 原生目录，成功后追加授权模型。Google 错误直接返回，网关列表不可用时保留原生目录 |
 | `POST /v1internal:generateContent`、`streamGenerateContent`、`countTokens` | 按模型分流。Google 收到原始请求体，Magpie 收到解包后的 Gemini 请求。计数结果直接返回 |
 | 其他 `/v1internal:*` 和 `/v1internal/…` | 转发到 Google，包括账号和实验配置请求 |
-| `GET /models`、`/v1beta/models`、`/v1/models` | 根据授权目录生成列表，前两者返回 Gemini `models`，`/v1/models` 返回 `data`。无授权模型时返回空列表 |
-| 上述路径下的 `POST /<id>:<action>` | 授权后转发给网关，保留原始 Gemini 请求和响应格式，未知或未授权模型在本机返回 400 |
+| 其他路径 | 在本机返回 `404 NOT_FOUND` |
 
 Google 方向默认使用 `https://daily-cloudcode-pa.googleapis.com`，保留 Google 认证信息和独立的 `Set-Cookie` 响应头。开发者测试可指定回环服务，需使用虚构凭据。两个方向都移除请求与响应的 `x-bridge-*` 和逐跳头。转发到 Magpie 只复制 `content-type`、`accept`，查询参数只保留 `alt=sse`。Google 令牌、Cookie、API 密钥和会话头不会转发给网关。
 
@@ -87,31 +86,34 @@ Google 方向默认使用 `https://daily-cloudcode-pa.googleapis.com`，保留 G
 
 ## 模型列表合并与槽位分配
 
-目录保留原生模型、配额、默认选择及排序。新增条目追加到推荐组或第一个排序的首组，`quotaInfo.remainingFraction` 固定为 `1`，只供界面兼容。显式上下文小于 16,000 的模型会被过滤。缺省上下文和输出分别为 200,000 和 32,768 个 token。`maxOutputTokens` 限制在 1,024 到上下文一半之间，上例会显示 8,192。
+目录保留原生模型、配额、默认选择及排序。新增条目追加到推荐组或第一个排序的首组，`quotaInfo.remainingFraction` 固定为 `1`，只供界面兼容。
+
+插件将 Magpie 的 `context` 和 `output` 原样写入模型条目的 `maxTokens` 和 `maxOutputTokens`。插件分别校验这两个值。只有当某一项缺失或无法转换为大于零的安全整数时，才对该项使用默认值。上下文窗口默认为 200,000 个 token，最大输出长度默认为 32,768 个 token。
 
 | 用途 | `provider/demo` 的 `high` 变体示例 |
 | --- | --- |
 | 选择器键 | `magpie/provider/demo-high` |
-| 接口类型 | `API_PROVIDER_OPENAI_RESPONSES_VERTEX`（不设置 `modelUrl`，请求留在 `CLOUD_CODE_URL` 的 `/v1internal:*` 通道，且避免 `GOOGLE_GEMINI` 的 256K 压缩上限） |
+| 上下文窗口与最大输出长度 | `maxTokens: 12000`、`maxOutputTokens: 9000` |
+| 接口类型 | `API_PROVIDER_OPENAI_RESPONSES_VERTEX`（不设置 `modelUrl`，Antigravity 通过 `CLOUD_CODE_URL` 发送 `/v1internal:*` 请求） |
 | 持久槽位 | `MODEL_PLACEHOLDER_M334`，具体编号取决于绑定和原生占用 |
 | 网关路径 | `/v1beta/models/provider/demo:high:generateContent` |
 
-- 默认推理级别优先采用声明且受支持的值，其次为 `high`，最后取首个支持的级别。`xhigh`、`max` 和 `ultra` 均显示为级别 4，路由仍按后缀区分。短名称与原生模型冲突时，选择器和直连列表改用唯一选择器键。网关声明的 `:high`、`@high` 等字面 ID 优先于推理级别别名。
+- 默认推理级别优先采用声明且受支持的值，其次为 `high`，最后取首个支持的级别。`xhigh`、`max` 和 `ultra` 均显示为级别 4，路由仍按后缀区分。短名称与原生模型冲突时，使用唯一的选择器键访问 Magpie 模型。网关声明的 `:high`、`@high` 等字面 ID 优先于推理级别别名。
 - 读取原生目录后才分配新槽位。按模型 ID 和推理级别的哈希探测 M334–M399、M738–M1650，避开 Google 的标识。`slots.json` 持久记录绑定、最后出现时间和停用标记。槽位耗尽时只回收最久未使用的非活跃项，没有可回收项时不再添加变体。
-- 已知的 Google 原生标识优先。其他 `magpie/`、`gemini-api://` 和曾分配的槽位在缓存过期时重新检查。模型移除、无权访问或目录不可用时返回本机 `400 INVALID_ARGUMENT`，重启后仍能识别保留的旧槽位。未分配的占位符或无法匹配的普通短名称仍走 Google。
+- 已知的 Google 原生标识优先。对于 `magpie/` 开头的标识和曾分配的槽位，服务会核对模型授权。模型已移除、无权访问或目录不可用时，服务在本机返回 `400 INVALID_ARGUMENT`。重启后仍能识别已停用的槽位。未分配的占位符或无法匹配的普通短名称仍走 Google。
 
 ## 生成、流式响应与签名
 
 [协议模块](./src/protocol.mjs)支持顶层、`request` 和嵌套的 `generateContentRequest`。Cloud Code 到 Gemini 只保留 `contents`、`systemInstruction`、`tools`、`toolConfig`、`safetySettings`、`generationConfig`、`cachedContent`。工具声明中长度、条目和属性数的非负整数字符串会转成数字，示例和默认值保持原样。`model` 消息中连续的 `functionResponse` 按原顺序拆到 `user` 消息。显式推理级别和预算（包括零）优先于路由默认值。
 
 - 普通生成把 Gemini JSON 放入 `response`。流式生成按完整 SSE 事件即时封装，支持跨分片 UTF-8、多行 `data:` 及 CRLF，忽略 `[DONE]`。错误保留顶层 `error`。
-- `requestTimeoutMs` 限制等待响应头和后续每个数据块的时间，默认 120 秒。原生流、直连 Gemini 流和转换后的 SSE 都在收到数据时重置计时。响应开始前超时返回 504，已开始的流超时则中止传输。管道处理背压，客户端断开时取消上游读取。
+- 生成请求的超时由 Magpie 和 Antigravity 控制。插件等待响应头和后续数据块时不设额外时限。流式管道处理背压，客户端断开连接时，插件会取消对应的上游请求。
 - `thoughtSignatureStore` 默认开启。[签名缓存](./src/signatures.mjs)将 Cloud Code 生成响应中 `functionCall` 的真实 `thoughtSignature` 换成占位符，文本部分的签名原样保留。匹配键是会话 ID、基础模型、工具名、规范化参数及可选调用 ID 的 SHA-256 摘要。相同模型的不同推理级别可共用签名。缺少会话、更换模型、冲突或过期时移除占位符，禁止借用其他调用的签名。
 - `signatures.json` 最多保留 5,000 条匹配记录，有效期 30 天。一个带 ID 的调用可以产生两个键，便于客户端省略 ID 时查找。关闭功能后停止读写缓存，原文件保留。签名和槽位缓存使用 `0600` 临时文件和原子替换，拒绝符号链接与特殊文件。无法持久化时继续使用内存。
 
 ## 环境配置与恢复
 
-[环境管理模块](./src/ops.mjs)将配置、恢复记录和备份保存在 `~/.config/magpie-agy-byom/`，仅设置 `CLOUD_CODE_URL`。旧版 `GOOGLE_GEMINI_BASE_URL` 和占位 `GEMINI_API_KEY` 不再注入。独立的 AICode 请求不经过本机服务。插件只清理恰好等于 `http://127.0.0.1:24180` 的旧 `AICODE_ENDPOINT_URL`，不会修改其他工具的脚本或备份。
+[环境管理模块](./src/ops.mjs)将配置、恢复记录和备份保存在 `~/.config/magpie-agy-byom/`，仅设置 `CLOUD_CODE_URL`。
 
 ### Linux 与 macOS
 
@@ -123,11 +125,11 @@ Google 方向默认使用 `https://daily-cloudcode-pa.googleapis.com`，保留 G
 
 zsh 登录时读取 `~/.zlogin`。bash 按 `~/.bash_profile`、`~/.bash_login`、`~/.profile` 的顺序选择已有文件，前两者均不存在时使用 `~/.profile`。未设置 `SHELL` 时优先使用已有的 `~/.zlogin`，其他情况使用 `~/.profile`。两种启用模式都要求私有目录存在 `enabled` 标记，且 `curl` 在 0.5 秒内从 `/healthz` 收到 HTTP 200 和本服务名称。条件不满足时保留原有环境，正常退出宿主也保留代码块。
 
-首次修改前备份原文件，检查符号链接、特殊文件和并发修改。切换 Shell 或从 `all` 切回 `app` 会移除多余代码块。撤销时保留用户后续修改。旧版脚本随重新配置更新，已启动的进程请重启以刷新环境。
+首次修改前备份原文件，检查符号链接、特殊文件和并发修改。切换 Shell 或从 `all` 切回 `app` 会移除多余代码块。撤销时保留用户后续修改。更改配置后，请重启 Antigravity 并新开终端。
 
 ### Windows
 
-`app` 和 `all` 均通过 PowerShell 修改 `HKCU\Environment` 中的当前用户变量，后续启动的其他程序也可能继承。子进程仅接收必要系统环境和操作请求。`state.json` 保存宿主实例、变量的原始值、注册表类型和预期写入值。`off`、回滚和正常退出时只恢复仍由本插件管理的值。升级时通过同一机制恢复旧版 Gemini 变量，外部修改保留。
+`app` 和 `all` 均通过 PowerShell 修改 `HKCU\Environment` 中的当前用户变量，后续启动的其他程序也可能继承。子进程仅接收必要系统环境和操作请求。`state.json` 保存宿主实例、变量的原始值、注册表类型和预期写入值。切换到 `off`、回滚或正常退出时，插件仅恢复仍由它管理的 `CLOUD_CODE_URL`，保留用户在外部所做的修改。
 
 [Magpie 的 readline 关闭处理程序](https://github.com/yetone/magpie/blob/v0.1.6571/internal/plugin/host.js#L4921-L4924)可能同步退出进程。宿主优先监听标准输入并处理进程退出事件，先取消进行中的设置，再同步恢复本实例对应的变量。强制结束或断电后可重新启用插件并选择 `off`，也可先关闭 Magpie 再运行 `rollback`。恢复后请从开始菜单或资源管理器重启应用。
 
@@ -143,7 +145,7 @@ zsh 登录时读取 `~/.zlogin`。bash 按 `~/.bash_profile`、`~/.bash_login`�
 | `apply --shell-mode app` | 检查本机服务后配置启动环境。可选 `all` 或 `off`，关闭时无需服务在线 |
 | `rollback` | 撤销托管环境。`--restore-backup` 只在文件未被改动且备份通过校验时恢复原始快照 |
 
-`doctor` 按 `--magpie-url`、`MAGPIE_URL`、已连接智能体的 `gatewayUrl`、`http://127.0.0.1:3425` 的优先级选择诊断目标。它不会把本机服务监听端口当成网关探测。顶层 `modelCount` 表示网关返回的可用模型数量，`agentState.modelCount` 表示通过目录校验的智能体授权模型数。`magpieNativeTakeover` 兼容字段取自智能体连接状态。损坏或不可读的记录可能显示 `null`，诊断不会输出密钥或签名原文。
+`doctor` 按 `--magpie-url`、`MAGPIE_URL`、已连接智能体的 `gatewayUrl`、`http://127.0.0.1:3425` 的优先级选择诊断目标。它不会把本机服务监听端口当成网关探测。顶层 `modelCount` 表示网关返回的可用模型数量，`agentState.modelCount` 表示通过目录校验的智能体授权模型数。`agentState.connected` 表示智能体是否已连接。损坏或不可读的记录可能显示 `null`，诊断不会输出密钥或签名原文。
 
 `start` 可用 `--magpie-url` 指定缺少智能体网关地址时使用的本机网关。`--host` 和 `--port` 优先于 `MAGPIE_AGY_BYOM_HOST` 和 `MAGPIE_AGY_BYOM_PORT`。`apply`、`rollback` 支持 `--dry-run`。
 
@@ -159,7 +161,8 @@ zsh 登录时读取 `~/.zlogin`。bash 按 `~/.bash_profile`、`~/.bash_login`�
 
 | 项目 | 借鉴内容 |
 | --- | --- |
-| **[minhdevtry/agy-byom](https://github.com/minhdevtry/agy-byom)** | 主要灵感与协议参考，包括 `v1internal` 模型列表合并、`MODEL_PLACEHOLDER_M*` 槽位分配、Cloud Code 与 `gemini-api://` 双入口路由及跨平台设置 `CLOUD_CODE_URL` 的方式 |
+| **[minhdevtry/agy-byom](https://github.com/minhdevtry/agy-byom)** | 主要灵感与协议参考，包括 `v1internal` 模型列表合并、`MODEL_PLACEHOLDER_M*` 槽位分配及跨平台设置 `CLOUD_CODE_URL` 的方式 |
+| **[hina1016/magpie-agy-native](https://github.com/hina1016/magpie-agy-native)** | 仅用 `CLOUD_CODE_URL` 配置路由，在模型条目中指定 `API_PROVIDER_OPENAI_RESPONSES_VERTEX` 并省略 `modelUrl`，通过私有 `agent-state.json` 同步授权模型，使用 Go 标准库实现转发器 |
 | **[yetone/magpie](https://github.com/yetone/magpie)** | 本机 AI 网关和原生插件运行环境，包括 `agent`、`panels` 与 Bun `main` 宿主 |
 | **[google-gemini/gemini-cli](https://github.com/google-gemini/gemini-cli)** | Cloud Code `v1internal` 请求、响应及 SSE 事件格式 |
 | **[NoeFabris/opencode-antigravity-auth](https://github.com/NoeFabris/opencode-antigravity-auth)** | `fetchAvailableModels` 接口约定 |

@@ -27,10 +27,9 @@ export function buildMagpieHeaders(incomingHeaders = {}) {
   return { ...allowed, 'user-agent': 'antigravity/magpie-agy-byom' };
 }
 
-export function buildOfficialHeaders(incomingHeaders = {}, { preserveEncoding = false } = {}) {
-  const headers = filteredHeaders(incomingHeaders);
-  if (!preserveEncoding) headers.delete('accept-encoding');
-  return Object.fromEntries(headers);
+export function buildOfficialHeaders(incomingHeaders = {}) {
+  // Only the fetch transport needs to negotiate its own encoding.
+  return Object.fromEntries(filteredHeaders(incomingHeaders));
 }
 
 export function filterUpstreamResponseHeaders(incomingHeaders = {}, { preserveEncoding = false } = {}) {
@@ -44,14 +43,14 @@ export function filterUpstreamResponseHeaders(incomingHeaders = {}, { preserveEn
   return result;
 }
 
-export function buildMagpieGeneratePath(magpieModelId, effort, action, { literal = false } = {}) {
-  const segments = (literal ? magpieModelId : magpieModelId.replace(/^models\//, '')).split('/');
+export function buildMagpieGeneratePath(magpieModelId, effort, action) {
+  const segments = magpieModelId.split('/');
   if (segments.some(part => !part || part === '.' || part === '..' || /[\\\x00-\x1f?#]/.test(part)) ||
       !/^[a-z][a-z0-9_]*$/i.test(action) || (effort && !/^[a-z]+$/i.test(effort))) {
     throw new TypeError('Invalid Gemini model, effort or action');
   }
   const id = segments.map(encodeURIComponent).join('/');
-  const level = effort && effort !== 'none' ? `:${effort}` : '';
+  const level = effort ? `:${effort}` : '';
   return `/v1beta/models/${id}${level}:${action}`;
 }
 
@@ -116,25 +115,8 @@ export function wrapV1InternalResponse(geminiJson) {
   return { response: geminiJson };
 }
 
-export function formatGoogleError(code, message, status = 'INTERNAL') {
+export function formatGoogleError(code, message, status) {
   return { error: { code, status, message } };
-}
-
-export function parseDirectGeminiPath(pathname) {
-  const match = /^\/(?:(v1beta|v1)\/)?models(?:\/(.*))?$/.exec(pathname);
-  if (!match) return null;
-  const apiVersion = match[1] ?? 'v1beta';
-  if (!match[2]) return { apiVersion, rawModel: null, action: 'list' };
-  let part;
-  try {
-    part = decodeURIComponent(match[2]);
-  } catch {
-    return null;
-  }
-  const colon = part.lastIndexOf(':');
-  const action = part.slice(colon + 1);
-  if (colon < 1 || !/^[a-z][a-z0-9_]*$/i.test(action)) return null;
-  return { apiVersion, rawModel: part.slice(0, colon), action };
 }
 
 function translateEvent(event, rewritePayload) {
@@ -144,15 +126,14 @@ function translateEvent(event, rewritePayload) {
     .join('\n').trim();
   if (!data || data === '[DONE]') return '';
   const part = JSON.parse(data);
-  const payload = part?.error ? part : wrapV1InternalResponse(rewritePayload ? rewritePayload(part) : part);
+  const payload = part?.error ? part : wrapV1InternalResponse(rewritePayload(part));
   return `data: ${JSON.stringify(payload)}\n\n`;
 }
 
-async function* translateEvents(chunks, rewritePayload, onChunk) {
+async function* translateEvents(chunks, rewritePayload) {
   const decoder = new TextDecoder();
   let pending = '';
   for await (const chunk of chunks) {
-    onChunk?.();
     pending += decoder.decode(chunk, { stream: true });
     const events = pending.split(/\r?\n\r?\n/);
     pending = events.pop();
@@ -165,11 +146,11 @@ async function* translateEvents(chunks, rewritePayload, onChunk) {
   if (last) yield last;
 }
 
-export async function pipeGeminiSseAsV1Internal(readableStream, nodeRes, { signal, rewritePayload, onChunk } = {}) {
+export async function pipeGeminiSseAsV1Internal(readableStream, nodeRes, { signal, rewritePayload }) {
   const input = readableStream.getReader ? Readable.fromWeb(readableStream) : readableStream;
   try {
     // Pipeline propagates backpressure and cancels the upstream reader on disconnect.
-    await pipeline(input, chunks => translateEvents(chunks, rewritePayload, onChunk), nodeRes, { signal });
+    await pipeline(input, chunks => translateEvents(chunks, rewritePayload), nodeRes, { signal });
   } catch (error) {
     if (!signal?.aborted) throw error;
   }

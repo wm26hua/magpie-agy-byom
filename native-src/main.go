@@ -167,15 +167,17 @@ func (b *bridge) forward(c *call, m command) error {
 		req.Header.Add(pair[0], pair[1])
 	}
 
+	// Time upstream I/O only when a caller explicitly sets a positive timeout.
+	// Waiting for credit or stdout to drain is intentional backpressure.
 	timeout := time.Duration(m.TimeoutMs) * time.Millisecond
-	if timeout <= 0 {
-		timeout = 120 * time.Second
+	var timer *time.Timer
+	if timeout > 0 {
+		timer = time.AfterFunc(timeout, func() { c.cancel(context.DeadlineExceeded) })
 	}
-	// Time only upstream I/O. Waiting for the consumer to grant credit or
-	// drain stdout is intentional backpressure and must not expire the stream.
-	timer := time.AfterFunc(timeout, func() { c.cancel(context.DeadlineExceeded) })
 	res, err := b.client.Do(req)
-	timer.Stop()
+	if timer != nil {
+		timer.Stop()
+	}
 	if err != nil {
 		return err
 	}
@@ -196,9 +198,13 @@ func (b *bridge) forward(c *call, m command) error {
 			return c.ctx.Err()
 		case <-c.credits:
 		}
-		timer.Reset(timeout)
+		if timer != nil {
+			timer.Reset(timeout)
+		}
 		n, readErr := res.Body.Read(buf)
-		timer.Stop()
+		if timer != nil {
+			timer.Stop()
+		}
 		if err := c.ctx.Err(); err != nil {
 			return err
 		}

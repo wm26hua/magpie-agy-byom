@@ -10,7 +10,7 @@ import { isLoopback, loadConfig, loopbackPort } from './config.mjs';
 import { createGoogleTransport } from './google-transport.mjs';
 import {
   buildMagpieGeneratePath, buildMagpieHeaders, buildOfficialHeaders, filterUpstreamResponseHeaders, formatGoogleError,
-  parseDirectGeminiPath, pipeGeminiSseAsV1Internal, unwrapV1InternalRequest, wrapV1InternalResponse,
+  pipeGeminiSseAsV1Internal, unwrapV1InternalRequest, wrapV1InternalResponse,
 } from './protocol.mjs';
 import { createSignatureStore } from './signatures.mjs';
 
@@ -49,14 +49,10 @@ function responseHeaders({ headers, transport }) {
   return filterUpstreamResponseHeaders(headers, { preserveEncoding: transport === 'go' });
 }
 
-function responseBody(upstream, onChunk) {
-  return Readable.fromWeb(upstream.body).on('data', onChunk);
-}
-
-async function relay(upstream, res, { signal, onChunk }) {
+async function relay(upstream, res, signal) {
   res.writeHead(upstream.status, responseHeaders(upstream));
   if (!upstream.body) return res.end();
-  await pipeline(responseBody(upstream, onChunk), res, { signal });
+  await pipeline(Readable.fromWeb(upstream.body), res, { signal });
 }
 
 async function readRequestBody(req, res) {
@@ -95,15 +91,6 @@ function isCrossSitePost({ method, headers }) {
   return mode !== 'cors' || site !== undefined;
 }
 
-function directList(models, apiVersion) {
-  if (apiVersion === 'v1') return { object: 'list', data: models.map(({ id }) => ({ id, object: 'model' })) };
-  return { models: models.map(model => ({
-    name: `models/${model.id}`, displayName: model.displayName,
-    inputTokenLimit: model.contextWindow, outputTokenLimit: model.maxOutputTokens,
-    supportedGenerationMethods: [...MODEL_ACTIONS],
-  })) };
-}
-
 export function createBridgeServer(options = {}) {
   const env = options.env ?? process.env;
   const config = Object.freeze(loadConfig(options, env));
@@ -116,11 +103,11 @@ export function createBridgeServer(options = {}) {
   const fetchImpl = options.fetchImpl ?? fetch;
   let catalog, signatures, googleTransport;
 
-  async function sendPicker(response, res, { catalog, onChunk }) {
+  async function sendPicker(response, res, catalog) {
     // Keep the upstream bytes until we know we can actually change the picker.
     // Only the Go transport delivers raw compressed bytes. Fetch has decoded them.
     const headers = responseHeaders(response);
-    const bytes = await readBuffer(responseBody(response, onChunk));
+    const bytes = await readBuffer(Readable.fromWeb(response.body));
     const original = () => res.writeHead(response.status, headers).end(bytes);
     const encoding = headers['content-encoding']?.toLowerCase() ?? 'identity';
     if (draining || !['identity', 'gzip', 'deflate'].includes(encoding)) return original();
@@ -139,8 +126,7 @@ export function createBridgeServer(options = {}) {
     return sendJson(res, response.status, merged, headers);
   }
 
-  async function handle(req, res, activity) {
-    const { signal, onChunk, catalog, signatures, googleTransport } = activity;
+  async function handle(req, res, { signal, catalog, signatures, googleTransport }) {
     const { host, origin } = req.headers;
     const address = getAddress();
     const authority = new URL(address.url).host;
@@ -163,44 +149,33 @@ export function createBridgeServer(options = {}) {
       return path === '/' ? sendStatusPage(res, authority, status) : sendJson(res, 200, status);
     }
 
-    const direct = parseDirectGeminiPath(path);
-    if (direct && method === 'GET' && !direct.rawModel) {
-      // Build both response formats from the same authorized rows as the picker.
-      const models = await catalog.getDirectModels();
-      return sendJson(res, 200, directList(models, direct.apiVersion));
-    }
-    if (direct ? method !== 'POST' : !/^\/v1internal[:/]/.test(path)) {
+    if (!/^\/v1internal[:/]/.test(path)) {
       return fail(res, 404, 'Unknown endpoint', 'NOT_FOUND');
     }
-    const bytes = direct || method === 'GET' || method === 'HEAD' ? undefined : await readRequestBody(req, res);
+    const bytes = method === 'GET' || method === 'HEAD' ? undefined : await readRequestBody(req, res);
     if (bytes === null) return;
     async function official() {
-      onChunk();
       const { status, headers, bodyStream, transport } = await googleTransport.request({
-        method, path: path + url.search, headers: buildOfficialHeaders(req.headers, { preserveEncoding: true }),
-        bodyBuffer: bytes, timeoutMs: config.requestTimeoutMs, signal,
+        method, path: path + url.search, headers: buildOfficialHeaders(req.headers), bodyBuffer: bytes, signal,
       });
-      onChunk();
       const response = { status, headers, body: bodyStream, transport };
       if (method === 'POST' && path === '/v1internal:fetchAvailableModels' && status === 200 && bodyStream) {
-        return sendPicker(response, res, activity);
+        return sendPicker(response, res, catalog);
       }
-      return relay(response, res, activity);
+      return relay(response, res, signal);
     }
-    const action = direct?.action ?? path.slice('/v1internal:'.length);
-    if (!direct && (method !== 'POST' || !path.startsWith('/v1internal:') || !MODEL_ACTIONS.has(action))) {
-      return official();
-    }
-    const json = direct ? null : readEnvelope(bytes, res);
-    if (!direct && !json) return;
-    const identifiers = direct ? [direct.rawModel] : [
+    const action = path.slice('/v1internal:'.length);
+    if (method !== 'POST' || !path.startsWith('/v1internal:') || !MODEL_ACTIONS.has(action)) return official();
+    const json = readEnvelope(bytes, res);
+    if (!json) return;
+    const identifiers = [
       json.model, json.request?.model, json.request?.generateContentRequest?.model, json.generateContentRequest?.model,
     ].filter(id => id != null);
     const [identifier, ...nested] = identifiers;
     const route = await catalog.ensureAndResolve(identifier);
     const unavailable = () => fail(res, 400, 'Unknown or unavailable Magpie model', 'INVALID_ARGUMENT');
     if (!route) {
-      if (direct || identifiers.some(id => catalog.isOwnedModelIdentifier(id))) return unavailable();
+      if (identifiers.some(id => catalog.ownsIdentifier(id))) return unavailable();
       return official();
     }
 
@@ -213,19 +188,7 @@ export function createBridgeServer(options = {}) {
       return current?.magpieModelId === route.magpieModelId && current.effort === route.effort;
     };
     if (port === address.port || port === officialPort || !matches(identifier) ||
-        nested.some(id => catalog.isOwnedModelIdentifier(id) && !matches(id))) return unavailable();
-    const target = buildMagpieGeneratePath(route.magpieModelId, route.effort, action, { literal: true });
-    // Rebuild the query so a Google key or access token cannot reach the gateway.
-    const alt = url.searchParams.get('alt') === 'sse' ? '?alt=sse' : '';
-    async function magpie(body) {
-      onChunk();
-      const response = await fetchImpl(gateway + target + alt, {
-        method, headers: buildMagpieHeaders(req.headers), body, signal, redirect: 'manual', duplex: 'half',
-      });
-      onChunk();
-      return response;
-    }
-    if (direct) return relay(await magpie(req), res, activity);
+        nested.some(id => catalog.ownsIdentifier(id) && !matches(id))) return unavailable();
 
     let body;
     try {
@@ -235,8 +198,13 @@ export function createBridgeServer(options = {}) {
     }
     const scope = { sessionId: json.sessionId || json.request?.sessionId || null, baseModelId: route.magpieModelId };
     if (config.thoughtSignatureStore) body = signatures.restoreInboundPayload(body, scope);
-    const response = await magpie(JSON.stringify(body));
-    if (!response.ok || !response.body || action === 'countTokens') return relay(response, res, activity);
+    const target = buildMagpieGeneratePath(route.magpieModelId, route.effort, action);
+    // Rebuild the query so a Google key or access token cannot reach the gateway.
+    const alt = url.searchParams.get('alt') === 'sse' ? '?alt=sse' : '';
+    const response = await fetchImpl(gateway + target + alt, {
+      method, headers: buildMagpieHeaders(req.headers), body: JSON.stringify(body), signal, redirect: 'manual',
+    });
+    if (!response.ok || !response.body || action === 'countTokens') return relay(response, res, signal);
     const rewritePayload = payload => signatures.rewriteOutboundPayload(payload, scope);
     const headers = responseHeaders(response);
     if (action === 'streamGenerateContent') {
@@ -247,9 +215,9 @@ export function createBridgeServer(options = {}) {
         'x-accel-buffering': 'no',
       });
       res.flushHeaders();
-      return pipeGeminiSseAsV1Internal(response.body, res, { signal, onChunk, rewritePayload });
+      return pipeGeminiSseAsV1Internal(response.body, res, { signal, rewritePayload });
     }
-    const answer = await readJson(responseBody(response, onChunk));
+    const answer = await readJson(Readable.fromWeb(response.body));
     sendJson(res, response.status, answer?.error ? answer : wrapV1InternalResponse(rewritePayload(answer)), headers);
   }
 
@@ -259,25 +227,22 @@ export function createBridgeServer(options = {}) {
     if (draining) return fail(res, 503, 'Service is shutting down', 'UNAVAILABLE');
     inFlight++;
     const controller = new AbortController();
-    let timeout;
-    function onChunk() {
-      if (timeout) timeout.refresh();
-      else if (!controller.signal.aborted) timeout = setTimeout(() => controller.abort(), config.requestTimeoutMs);
-    }
     res.once('close', () => {
-      clearTimeout(timeout);
       if (!res.writableFinished) controller.abort();
       if (--inFlight === 0 && draining) server.closeIdleConnections();
     });
-    handle(req, res, { signal: controller.signal, onChunk, catalog, signatures, googleTransport }).catch(error => {
+    handle(req, res, { signal: controller.signal, catalog, signatures, googleTransport }).catch(error => {
       if (res.destroyed || res.writableEnded) return;
       if (res.headersSent) return res.destroy();
-      if (controller.signal.aborted || error.code === 'TIMEOUT') {
+      if (error.code === 'TIMEOUT') {
         return fail(res, 504, 'Upstream request timed out', 'DEADLINE_EXCEEDED');
       }
       fail(res, 502, 'Upstream request failed', 'UNAVAILABLE');
     });
   });
+  // Generation may be silent for an arbitrary interval. A disconnected client still cancels it.
+  server.requestTimeout = 0;
+  server.timeout = 0;
 
   function getAddress() {
     const address = server.address();
@@ -309,8 +274,7 @@ export function createBridgeServer(options = {}) {
       if (pending?.operation === stop) return getAddress(); // Skip setup on early shutdown.
       // The previous host can change both caches until it releases the port.
       catalog = createCatalogManager({
-        magpieUrl: config.magpieUrl, modelPrefix: config.modelPrefix, cacheTtlMs: config.catalogCacheTtlMs,
-        timeoutMs: Math.min(5000, config.requestTimeoutMs), fetchImpl,
+        magpieUrl: config.magpieUrl, modelPrefix: config.modelPrefix, cacheTtlMs: config.catalogCacheTtlMs, fetchImpl,
         agentStateFile: config.agentStateFile, slotsFile: config.slotsFile,
         allowGatewayFallback: options.allowGatewayFallback ?? true,
       });

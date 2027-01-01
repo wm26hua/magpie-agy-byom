@@ -49,7 +49,7 @@ test('concurrent host starts share a single bridge, apply bounded options and ru
   const calls = [];
   args.opsModule = { syncShellHookPreference(params) { calls.push(params); } };
   args.options = {
-    gatewayPort: 4242, requestTimeoutMs: 600000, catalogCacheTtlMs: 1000, autoConfigureShellHook: false,
+    gatewayPort: 4242, catalogCacheTtlMs: 1000, shellMode: 'off',
     host: '0.0.0.0', port: 9999, officialUrl: 'http://localhost:8080', homeDir: '/untrusted',
   };
   const [runtime, other] = await Promise.all([startHostRuntime(args), startHostRuntime(args)]);
@@ -62,13 +62,13 @@ test('concurrent host starts share a single bridge, apply bounded options and ru
   assert.equal(bridge.config.port, 0);
   assert.equal(bridge.config.officialUrl, 'https://daily-cloudcode-pa.googleapis.com');
   assert.equal(bridge.config.magpieUrl, 'http://127.0.0.1:4242');
-  assert.equal(bridge.config.requestTimeoutMs, 600000);
+  assert.equal(bridge.server.requestTimeout, 0);
+  assert.equal(bridge.server.timeout, 0);
   assert.equal(bridge.config.catalogCacheTtlMs, 1000);
   assert.deepEqual(calls, [{
     homeDir: args.homeDir, env: args.env, platform: args.platform, host, port, shellMode: 'off', skipHealthCheck: true,
   }]);
   assert.equal(bridge.config.shellMode, 'off');
-  assert.equal(bridge.config.autoConfigureShellHook, false);
   assert.deepEqual(await (await fetch(`${url}/healthz`)).json(), { ok: true, service: 'magpie-agy-byom' });
 });
 
@@ -114,7 +114,7 @@ test('host restricts transport overrides and waits for its helper to exit on shu
 for (const event of ['end', 'close', 'SIGTERM', 'SIGINT']) {
   test(`${event} releases the port immediately and detaches retirement listeners`, async t => {
     const args = sandbox(t);
-    const { bridge, stop } = await startHostRuntime({ ...args, options: { autoConfigureShellHook: false } });
+    const { bridge, stop } = await startHostRuntime({ ...args, options: { shellMode: 'off' } });
     t.after(stop);
     const { port } = bridge.getAddress();
     const source = event.startsWith('SIG') ? args.proc : args.stdin;
@@ -169,14 +169,14 @@ test('a reload applies the shell hook when enabled and rolls it back when disabl
   const paths = getPaths(args.homeDir, args.env, args.platform);
   const original = 'export EXAMPLE=1\n';
   writeFileSync(paths.profilePath, original);
-  const active = await startHostRuntime({ ...args, options: { autoConfigureShellHook: true } });
+  const active = await startHostRuntime({ ...args, options: { shellMode: 'app' } });
   t.after(active.stop);
   assert.match(readFileSync(paths.profilePath, 'utf8'), /magpie-agy-byom\/env\.sh/);
   assert.ok(readFileSync(paths.envShFile, 'utf8').includes(active.bridge.getAddress().url));
   assert.equal(existsSync(paths.enabledFile), true);
   await active.stop();
   assert.equal(existsSync(paths.enabledFile), true, 'a host retirement alone leaves the health guard in place');
-  const reloaded = await startHostRuntime({ ...args, options: { autoConfigureShellHook: false } });
+  const reloaded = await startHostRuntime({ ...args, options: { shellMode: 'off' } });
   t.after(reloaded.stop);
   assert.equal(readFileSync(paths.profilePath, 'utf8'), original);
   assert.equal(existsSync(paths.enabledFile), false);
@@ -242,7 +242,7 @@ test('Windows cancels an in-flight setup before synchronously restoring its jour
 });
 
 test('Windows disables automatic setup on request and releases the port even if restoration fails', async t => {
-  const args = { ...sandbox(t), platform: 'win32', options: { autoConfigureShellHook: false } };
+  const args = { ...sandbox(t), platform: 'win32', options: { shellMode: 'off' } };
   const warn = t.mock.method(console, 'warn', () => {});
   let preference;
   const opsModule = {
@@ -292,16 +292,15 @@ test('a shell error is sanitized and leaves the bridge available with safe defau
   const args = sandbox(t);
   const warn = t.mock.method(console, 'warn', () => {});
   const opsModule = { async syncShellHookPreference() { throw new Error('private-profile-data'); } };
-  const options = { gatewayPort: 3426, requestTimeoutMs: 4999, catalogCacheTtlMs: 300001, autoConfigureShellHook: 'false' };
+  const options = { gatewayPort: 3426, catalogCacheTtlMs: 300001, shellMode: 'invalid' };
   const { bridge, stop } = await startHostRuntime({ ...args, options, opsModule });
   t.after(stop);
   assert.equal(warn.mock.callCount(), 1);
   assert.match(warn.mock.calls[0].arguments[0], /^magpie-agy-byom /);
   assert.doesNotMatch(warn.mock.calls[0].arguments.join(' '), /private-profile-data/);
   assert.equal(bridge.config.magpieUrl, 'http://127.0.0.1:3425');
-  assert.equal(bridge.config.requestTimeoutMs, 120000);
   assert.equal(bridge.config.catalogCacheTtlMs, 15000);
-  assert.equal(bridge.config.autoConfigureShellHook, true);
+  assert.equal(bridge.config.shellMode, 'app');
   assert.equal((await fetch(`${bridge.getAddress().url}/healthz`)).status, 200);
 });
 
@@ -321,34 +320,36 @@ test('host authorizes only the connected agent and honors shellMode, private pat
   t.after(() => new Promise(resolve => gateway.close(resolve)));
   const gatewayPort = gateway.address().port;
   const options = {
-    gatewayPort, shellMode: 'all', autoConfigureShellHook: false, thoughtSignatureStore: false,
+    gatewayPort, shellMode: 'all', thoughtSignatureStore: false,
     allowGatewayFallback: true, agentStateFile: null, slotsFile: null, signaturesFile: null,
   };
   args.env.MAGPIE_AGY_BYOM_DRAIN_TIMEOUT_MS = '1250';
   const { bridge, stop } = await startHostRuntime({ ...args, options });
   t.after(stop);
   assert.equal(bridge.config.shellMode, 'all');
-  assert.equal(bridge.config.autoConfigureShellHook, true);
   assert.equal(bridge.config.thoughtSignatureStore, false);
   assert.equal(bridge.config.drainTimeoutMs, 1250);
   for (const file of ['agentStateFile', 'slotsFile', 'signaturesFile']) assert.equal(bridge.config[file], paths[file]);
   for (const file of [paths.profilePath, paths.interactiveProfilePath]) assert.match(readFileSync(file, 'utf8'), /env\.sh/);
   const { url } = bridge.getAddress();
-  const models = async () => (await (await fetch(`${url}/v1/models`)).json()).data.map(row => row.id);
-  const count = model => fetch(`${url}/models/${model}:countTokens`, { method: 'POST', body: '{}' });
-  assert.deepEqual(await models(), []);
+  const agentState = async () => (await (await fetch(`${url}/status`)).json()).agentState;
+  const count = id => fetch(`${url}/v1internal:countTokens`, {
+    method: 'POST', body: JSON.stringify({ model: `magpie/${id}`, request: {} }),
+  });
+  const gatewayUrl = `http://${host}:${gatewayPort}`;
+  const disconnected = { exists: false, enabled: false, connected: false, mode: 'disconnected', modelCount: 0, gatewayUrl };
+  assert.deepEqual(await agentState(), disconnected);
   assert.equal((await count('hidden')).status, 400);
-  assert.equal(bridge.catalog.getAgentStatus().mode, 'disconnected');
   assert.deepEqual(hits, []);
   writeFileSync(paths.agentStateFile, JSON.stringify({
-    enabled: true, gatewayUrl: `http://${host}:${gatewayPort}`, models: [{ id: 'shared' }],
+    enabled: true, gatewayUrl, models: [{ id: 'shared', context: 8000, output: 6000 }],
   }));
-  assert.deepEqual(await models(), ['shared']);
+  assert.deepEqual(await agentState(), { exists: true, enabled: true, connected: true, mode: 'agent', modelCount: 1, gatewayUrl });
   assert.equal((await count('hidden')).status, 400);
   const pending = count('shared');
   const upstream = await active.promise;
   rmSync(paths.agentStateFile);
-  assert.deepEqual(await models(), []);
+  assert.deepEqual(await agentState(), disconnected);
   assert.equal((await count('shared')).status, 400);
   assert.deepEqual(hits, ['/v1beta/models/shared:countTokens']);
   args.proc.emit('SIGTERM');

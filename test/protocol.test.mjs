@@ -12,7 +12,7 @@ import { createSignatureStore, SIGNATURE_STANDIN } from '../src/signatures.mjs';
 import { loadConfig, loadMagpiePluginOptions } from '../src/config.mjs';
 import {
   buildMagpieGeneratePath, buildMagpieHeaders, buildOfficialHeaders, filterUpstreamResponseHeaders,
-  parseDirectGeminiPath, pipeGeminiSseAsV1Internal, unwrapV1InternalRequest, wrapV1InternalResponse,
+  pipeGeminiSseAsV1Internal, unwrapV1InternalRequest, wrapV1InternalResponse,
 } from '../src/protocol.mjs';
 
 const id = 'provider-1/auto/demo-2.0-chat';
@@ -57,7 +57,7 @@ test('plugin options are allowlisted and explicit configuration takes precedence
     execFileImpl(file, args, options, callback) {
       calls.push({ file, args, shell: options.shell });
       callback(null, JSON.stringify({
-        gatewayPort: 4567, requestTimeoutMs: 5000, catalogCacheTtlMs: 300000, autoConfigureShellHook: false,
+        gatewayPort: 4567, catalogCacheTtlMs: 300000, shellMode: 'off',
         host: '0.0.0.0', port: 8888, officialUrl: 'https://example.test', ignored: 'fixture',
       }));
     },
@@ -68,19 +68,18 @@ test('plugin options are allowlisted and explicit configuration takes precedence
   assert.deepEqual(calls[0].args, ['plugin', 'options', manifest.name]);
   assert.ok(!calls[0].shell);
   assert.deepEqual(plugin, {
-    magpieUrl: 'http://127.0.0.1:4567', requestTimeoutMs: 5000, catalogCacheTtlMs: 300000, autoConfigureShellHook: false,
+    magpieUrl: 'http://127.0.0.1:4567', catalogCacheTtlMs: 300000, shellMode: 'off',
   });
   const applied = loadConfig({}, {}, plugin);
   assert.equal(applied.magpieUrl, plugin.magpieUrl);
-  assert.equal(applied.requestTimeoutMs, plugin.requestTimeoutMs);
   assert.equal(applied.catalogCacheTtlMs, plugin.catalogCacheTtlMs);
-  assert.equal(applied.autoConfigureShellHook, false);
-  assert.equal(loadConfig({}, {}).autoConfigureShellHook, true);
+  assert.equal(applied.shellMode, 'off');
+  assert.equal(loadConfig({}, {}).shellMode, 'app');
   const env = { MAGPIE_URL: 'http://127.0.0.1:4568' };
   assert.equal(loadConfig({}, env, plugin).magpieUrl, env.MAGPIE_URL);
-  const explicit = loadConfig({ magpieUrl, requestTimeoutMs: 8500, catalogCacheTtlMs: 1234 }, env, plugin);
+  const explicit = loadConfig({ magpieUrl, catalogCacheTtlMs: 1234, shellMode: 'all' }, env, plugin);
+  assert.equal(explicit.shellMode, 'all');
   assert.equal(explicit.magpieUrl, magpieUrl);
-  assert.equal(explicit.requestTimeoutMs, 8500);
   assert.equal(explicit.catalogCacheTtlMs, 1234);
 
   const root = fileURLToPath(new URL('..', import.meta.url)).slice(0, -1);
@@ -88,29 +87,29 @@ test('plugin options are allowlisted and explicit configuration takes precedence
   const local = await loadMagpiePluginOptions({
     execFileImpl(_file, args, _options, callback) {
       names.push(args.at(-1));
-      callback(null, args.at(-1) === root ? '{"autoConfigureShellHook":false}' : '{}');
+      callback(null, args.at(-1) === root ? '{"shellMode":"off"}' : '{}');
     },
   });
   assert.deepEqual(names, [manifest.name, root]);
-  assert.deepEqual(local, { autoConfigureShellHook: false });
+  assert.deepEqual(local, { shellMode: 'off' });
 });
 
 test('plugin option bounds are inclusive and invalid fields are ignored independently', async () => {
   const load = values => loadMagpiePluginOptions({
     execFileImpl: (_file, _args, _options, callback) => callback(null, JSON.stringify(values)),
   });
-  assert.deepEqual(await load({ gatewayPort: 1024, requestTimeoutMs: 600000, catalogCacheTtlMs: 1000 }), {
-    magpieUrl: 'http://127.0.0.1:1024', requestTimeoutMs: 600000, catalogCacheTtlMs: 1000,
+  assert.deepEqual(await load({ gatewayPort: 1024, catalogCacheTtlMs: 1000 }), {
+    magpieUrl: 'http://127.0.0.1:1024', catalogCacheTtlMs: 1000,
   });
-  assert.deepEqual(await load({ gatewayPort: 65535, requestTimeoutMs: 600001, catalogCacheTtlMs: 999 }), {
+  assert.deepEqual(await load({ gatewayPort: 65535, catalogCacheTtlMs: 999 }), {
     magpieUrl: 'http://127.0.0.1:65535',
   });
   for (const values of [
-    { gatewayPort: 1023, requestTimeoutMs: 4999, catalogCacheTtlMs: 300001 },
-    { gatewayPort: 65536, requestTimeoutMs: 600001, catalogCacheTtlMs: 999 },
-    { gatewayPort: 3425.1, requestTimeoutMs: 'invalid', catalogCacheTtlMs: null },
-    { gatewayPort: 3426, autoConfigureShellHook: 'false' },
-    { autoConfigureShellHook: 1 },
+    { gatewayPort: 1023, catalogCacheTtlMs: 300001 },
+    { gatewayPort: 65536, catalogCacheTtlMs: 999 },
+    { gatewayPort: 3425.1, catalogCacheTtlMs: null },
+    { gatewayPort: 3426, shellMode: 'invalid' },
+    { shellMode: false },
   ]) assert.deepEqual(await load(values), {});
 });
 
@@ -157,44 +156,37 @@ test('local and hop-by-hop fields are filtered both ways without losing response
 });
 
 test('raw relays preserve caller and upstream encodings unless explicitly marked hop-by-hop', () => {
-  const raw = { preserveEncoding: true };
   for (const [filter, field, value] of [
     [buildOfficialHeaders, 'accept-encoding', 'gzip, deflate'],
-    [filterUpstreamResponseHeaders, 'content-encoding', 'gzip'],
+    [headers => filterUpstreamResponseHeaders(headers, { preserveEncoding: true }), 'content-encoding', 'gzip'],
   ]) {
     const headers = new Headers({ [field]: value, 'X-Bridge-Test': 'hidden', 'content-length': '27' });
-    assert.deepEqual(filter(headers), {});
-    assert.deepEqual(filter(headers, raw), { [field]: value });
+    assert.deepEqual(filter(headers), { [field]: value });
     headers.set('connection', `Keep-Alive, ${field.toUpperCase()}`);
-    assert.deepEqual(filter(headers, raw), {});
-    assert.deepEqual(filter({}, raw), {});
+    assert.deepEqual(filter(headers), {});
+    assert.deepEqual(filter({}), {});
   }
+  assert.deepEqual(filterUpstreamResponseHeaders({ 'content-encoding': 'gzip' }), {});
   assert.equal(buildMagpieHeaders({ 'accept-encoding': 'gzip' })['accept-encoding'], undefined);
 });
 
 test('Magpie paths keep nested IDs and add only active effort suffixes', () => {
   for (const [name, effort, action, expected] of [
     [id, 'high', 'generateContent', `${id}:high:generateContent`],
-    [`models/${id}`, 'max', 'streamGenerateContent', `${id}:max:streamGenerateContent`],
-    [`models/${id}`, 'none', 'countTokens', `${id}:countTokens`],
+    [`models/${id}`, 'max', 'streamGenerateContent', `models/${id}:max:streamGenerateContent`],
+    [`models/${id}`, '', 'countTokens', `models/${id}:countTokens`],
     [id, '', 'generateContent', `${id}:generateContent`],
   ]) {
     assert.equal(buildMagpieGeneratePath(name, effort, action), `/v1beta/models/${expected}`);
   }
 });
 
-test('direct Gemini paths split at the last colon across all three ingress forms', () => {
-  for (const root of ['/v1beta/models', '/v1/models', '/models']) {
-    for (const rawModel of [`${id}@high`, `${id}:max`, id]) {
-      const parsed = parseDirectGeminiPath(`${root}/${rawModel}:streamGenerateContent`);
-      assert.equal(parsed.rawModel, rawModel);
-      assert.equal(parsed.action, 'streamGenerateContent');
-    }
+test('Magpie paths reject unsafe model segments, efforts and actions', () => {
+  for (const name of ['../model', 'a/./b', 'a//b', 'a?key=x', 'a#b', 'a\\b']) {
+    assert.throws(() => buildMagpieGeneratePath(name, '', 'generateContent'), TypeError);
   }
-  assert.deepEqual(parseDirectGeminiPath('/v1beta/models'), {
-    apiVersion: 'v1beta', rawModel: null, action: 'list',
-  });
-  assert.equal(parseDirectGeminiPath('/v1internal:generateContent'), null);
+  assert.throws(() => buildMagpieGeneratePath(id, 'high:low', 'generateContent'), TypeError);
+  assert.throws(() => buildMagpieGeneratePath(id, '', 'countTokens?key=x'), TypeError);
 });
 
 test('unwrap keeps multi-turn thought and tool parts intact, without envelope metadata or mutation', () => {
@@ -359,7 +351,7 @@ test('catalog preserves native entries and order, skips occupied slots and resol
     assert.equal(entry.maxOutputTokens, model.max_output_tokens);
     assert.equal(entry.apiProvider, 'API_PROVIDER_OPENAI_RESPONSES_VERTEX');
     assert.equal(entry.modelProvider, 'MODEL_PROVIDER_GOOGLE');
-    for (const alias of [key, entry.model, `gemini-api://${id}@${effort}`, `${id}@${effort}`, `${id}:${effort}`]) {
+    for (const alias of [key, entry.model, `${id}@${effort}`, `${id}:${effort}`]) {
       const route = catalog.resolveModel(alias);
       assert.equal(route?.magpieModelId, id, alias);
       assert.equal(route.effort, effort, alias);
@@ -372,32 +364,36 @@ test('catalog preserves native entries and order, skips occupied slots and resol
 
 test('native model URLs take precedence over every equivalent raw Magpie ID', async () => {
   const catalog = catalogWith(async () => Response.json({ data: [{ id: 'native-x' }, { id: 'other' }] }));
-  const official = { models: { native: { model: 'FOO', modelUrl: 'gemini-api://models/native-x' } } };
+  const official = { models: { native: { model: 'FOO', modelUrl: 'provider://models/native-x' } } };
   const picker = await catalog.mergeAvailableModels(official);
   assert.deepEqual(picker.models.native, official.models.native);
-  for (const alias of ['native', 'FOO', 'gemini-api://models/native-x', 'gemini-api://native-x', 'models/native-x', 'native-x']) {
+  for (const alias of ['native', 'FOO', 'provider://models/native-x', 'models/native-x', 'native-x']) {
     assert.equal(catalog.resolveModel(alias), null, alias);
-    assert.equal(catalog.isOwnedModelIdentifier(alias), false, alias);
+    assert.equal(catalog.ownsIdentifier(alias), false, alias);
     assert.equal(await catalog.ensureAndResolve(alias), null, alias);
   }
+  for (const url of ['provider://native-x', 'provider://models/other']) {
+    assert.equal(catalog.ownsIdentifier(url), true, url);
+    assert.equal(await catalog.ensureAndResolve(url), null, url);
+  }
+  assert.equal(catalog.resolveModel('magpie/native-x').magpieModelId, 'native-x');
   assert.equal(catalog.resolveModel('other').magpieModelId, 'other');
 });
 
-test('literal IDs outrank effort aliases, and direct discovery offers usable IDs even for native collisions', async () => {
+test('literal IDs outrank effort aliases, and picker keys resolve even for native collisions', async () => {
   const ids = ['demo/chat', 'demo/chat:high', 'demo/chat@high', 'models/abc', 'abc', 'native'];
   const rows = ids.map(id => ({ id, efforts: id === 'demo/chat' ? ['low', 'high'] : [] }));
   for (const data of [rows, [...rows].reverse()]) {
     const catalog = catalogWith(async () => Response.json({ data }));
     const { models } = await catalog.mergeAvailableModels({ models: { native: { model: 'GOOGLE' } } });
-    const advertised = await catalog.getDirectModels();
-    assert.deepEqual(advertised.map(row => row.id), data.map(row => row.id === 'native' ? 'magpie/native' : row.id));
-    for (const [i, row] of advertised.entries()) {
-      const route = catalog.resolveModel(row.id);
-      assert.equal(route.magpieModelId, data[i].id);
+    for (const { id } of data) {
+      const route = catalog.resolveModel(id === 'native' ? 'magpie/native' : id);
+      assert.equal(route.magpieModelId, id);
       assert.equal(models[route.catalogKey].modelUrl, undefined);
+      assert.equal(catalog.resolveModel(route.catalogKey), route);
       assert.equal(catalog.resolveModel(models[route.catalogKey].model), route);
-      const path = buildMagpieGeneratePath(route.magpieModelId, route.effort, 'generateContent', { literal: true });
-      const expected = row.id === 'demo/chat' ? 'demo/chat:high' : data[i].id.replace(':', '%3A').replace('@', '%40');
+      const path = buildMagpieGeneratePath(route.magpieModelId, route.effort, 'generateContent');
+      const expected = id === 'demo/chat' ? 'demo/chat:high' : id.replace(':', '%3A').replace('@', '%40');
       assert.equal(path, `/v1beta/models/${expected}:generateContent`);
     }
     assert.equal(catalog.resolveModel('demo/chat:low'), catalog.resolveModel('demo/chat@low'));
@@ -418,7 +414,7 @@ test('IDs resembling enum slots or picker keys cannot hijack other model routes'
     const row = models[route.catalogKey];
     assert.equal(row.modelUrl, undefined);
     assert.ok(!ids.includes(row.model));
-    for (const alias of [route.catalogKey, row.model, `gemini-api://${id}`]) {
+    for (const alias of [route.catalogKey, row.model]) {
       assert.equal(catalog.resolveModel(alias)?.magpieModelId, id, alias);
     }
   }
@@ -455,7 +451,7 @@ test('ownership follows the configured prefix and prior slots, with native alias
     return Response.json({ data: rows });
   } });
   const key = `custom/${id}`;
-  assert.equal(catalog.ownsIdentifier('gemini-api://models/custom/missing'), true);
+  assert.equal(catalog.ownsIdentifier('models/custom/missing'), true);
   assert.equal(catalog.ownsIdentifier('magpie/missing'), true);
   assert.equal(catalog.ownsIdentifier('MODEL_PLACEHOLDER_M334'), false);
   const original = await catalog.mergeAvailableModels({ models: {} });
@@ -473,8 +469,9 @@ test('ownership follows the configured prefix and prior slots, with native alias
   rows = [{ id }];
   const restored = await catalog.mergeAvailableModels({ models: {} });
   assert.equal(restored.models[key].model, slot);
-  await catalog.mergeAvailableModels({ models: { google: { model: slot, modelUrl: `gemini-api://${key}` } } });
-  for (const alias of [key, `models/${key}`, slot]) {
+  const modelUrl = `provider://${key}`;
+  await catalog.mergeAvailableModels({ models: { google: { model: slot, modelUrl } } });
+  for (const alias of [modelUrl, key, `models/${key}`, slot]) {
     assert.equal(catalog.ownsIdentifier(alias), false);
     assert.equal(await catalog.ensureAndResolve(alias), null);
   }
@@ -527,7 +524,7 @@ test('an unreachable gateway leaves the official picker usable and unchanged', a
   assert.equal(catalog.resolveModel('native'), null);
 });
 
-const scope = { sessionId: 'private-session', modelRef: 'provider/tool-model@high' };
+const scope = { sessionId: 'private-session', baseModelId: 'provider/tool-model' };
 const toolCall = { id: 'c1', name: 'lookup', args: { b: [{ y: 2, x: 1 }], a: 'sensitive argument' } };
 const signed = (thoughtSignature, functionCall = toolCall) => ({ functionCall, thoughtSignature });
 const responseWith = (...parts) => ({ candidates: [{ content: { role: 'model', parts } }] });
@@ -540,7 +537,7 @@ function restored(store, call = toolCall, context = scope, signature = SIGNATURE
   return result.contents[0].parts[0];
 }
 
-test('tool signatures round trip across effort levels, argument key order and AGY base64 encodings', () => {
+test('tool signatures round trip across argument key order and AGY base64 encodings', () => {
   const store = createSignatureStore();
   const thought = { thought: true, text: 'Checking', thoughtSignature: 'text-signature' };
   const unsigned = { functionCall: { name: 'other' } };
@@ -552,7 +549,7 @@ test('tool signatures round trip across effort levels, argument key order and AG
   const call = { ...toolCall, args: { a: 'sensitive argument', b: [{ x: 1, y: 2 }] } };
   for (const marker of [SIGNATURE_STANDIN, Buffer.from(SIGNATURE_STANDIN).toString('base64'),
     Buffer.from(SIGNATURE_STANDIN, 'base64url').toString('base64'), SIGNATURE_STANDIN.replaceAll('_', '/')]) {
-    const restoredCall = restored(store, call, { ...scope, modelRef: 'provider/tool-model:low' }, marker);
+    const restoredCall = restored(store, call, scope, marker);
     assert.deepEqual(restoredCall, signed('tool-signature', call));
   }
   const { id: omitted, ...withoutId } = call;
@@ -571,19 +568,22 @@ test('resolved literal IDs keep separate histories even when they resemble wire 
   for (const baseModelId of ids) {
     assert.deepEqual(restored(store, toolCall, { sessionId, baseModelId }), signed(`signature/${baseModelId}`));
   }
-  assert.deepEqual(restored(store, toolCall, { sessionId, modelRef: 'demo/chat:low' }), signed('signature/demo/chat'));
+  assert.deepEqual(restored(store, toolCall, { sessionId, baseModelId: 'demo/chat:low' }), { functionCall: toolCall });
 });
 
 test('unscoped, missing and mismatched tool signatures never cross model, session, tool, args or call ID', () => {
   const store = createSignatureStore();
   const payload = responseWith(signed('private'));
-  const missing = [{}, null, { modelRef: 'provider/tool-model' }, { ...scope, sessionId: ' ' }, { ...scope, modelRef: '' }];
+  const missing = [
+    {}, null, { baseModelId: scope.baseModelId }, { sessionId: scope.sessionId },
+    { ...scope, sessionId: ' ' }, { ...scope, baseModelId: '' },
+  ];
   for (const context of missing) {
     assert.deepEqual(store.rewriteOutboundPayload(payload, context), responseWith(signed(SIGNATURE_STANDIN)));
   }
   assert.equal(store.size(), 0);
   store.rewriteOutboundPayload(payload, scope);
-  for (const context of [...missing, { ...scope, modelRef: 'other@high' }, { ...scope, sessionId: 'other' }]) {
+  for (const context of [...missing, { ...scope, baseModelId: 'other' }, { ...scope, sessionId: 'other' }]) {
     assert.deepEqual(restored(store, toolCall, context), { functionCall: toolCall });
   }
   for (const changes of [{ name: 'search' }, { args: {} }, { id: 'unknown' }, { id: 1 }]) {
@@ -671,17 +671,15 @@ test('symlinks and special files are never read or replaced by private state cac
   assert.deepEqual(restored(memory), signed('private'));
 });
 
-test('streaming rewrites each Gemini payload before wrapping and counts even partial chunks as activity', async () => {
+test('streaming reassembles split events and rewrites Gemini payloads before wrapping', async () => {
   const store = createSignatureStore();
   const chunks = ['data: ', `${JSON.stringify(responseWith(signed('tool')))}\n\n`, 'data: [DONE]\n\n'].map(s => Buffer.from(s));
   const output = new PassThrough();
   let text = '';
-  let count = 0;
   output.on('data', chunk => { text += chunk; });
   await pipeGeminiSseAsV1Internal(Readable.from(chunks), output, {
-    onChunk() { count++; }, rewritePayload: part => store.rewriteOutboundPayload(part, scope),
+    rewritePayload: part => store.rewriteOutboundPayload(part, scope),
   });
-  assert.equal(count, chunks.length);
   assert.equal(text, `data: ${JSON.stringify({ response: responseWith(signed(SIGNATURE_STANDIN)) })}\n\n`);
   assert.deepEqual(restored(store), signed('tool'));
 });
@@ -700,31 +698,37 @@ test('agent state is the only allowlist, changes immediately, and clears all rou
   const state = {
     enabled: true, gatewayUrl, models: [
       { id: 'selected', name: 'Selected', context: 16384, output: 65536, images: true, efforts: ['high', 'low'] },
-      { id: 'tiny', context: 15999 }, { name: 'missing-id' },
+      { id: 'tiny', context: 100, output: 25 }, { name: 'missing-id' },
     ],
   };
   writeFileSync(agentStateFile, JSON.stringify(state));
   const picker = await catalog.mergeAvailableModels(native);
   assert.deepEqual(catalog.getAgentStatus(), {
-    exists: true, enabled: true, connected: true, mode: 'agent', modelCount: 1, gatewayUrl,
+    exists: true, enabled: true, connected: true, mode: 'agent', modelCount: 2, gatewayUrl,
   });
-  assert.equal(catalog.slotsCount, 2);
+  assert.equal(catalog.slotsCount, 3);
   assert.equal(catalog.agentGatewayUrl, gatewayUrl);
-  assert.deepEqual(Object.keys(picker.models), ['google', 'magpie/selected-high', 'magpie/selected-low']);
+  assert.deepEqual(Object.keys(picker.models), ['google', 'magpie/selected-high', 'magpie/selected-low', 'magpie/tiny']);
   const row = picker.models['magpie/selected-high'];
   assert.equal(row.supportsImages, true);
   assert.equal(row.displayName, 'Selected (High)');
-  assert.equal(row.maxTokens, 16384);
-  assert.equal(row.maxOutputTokens, 8192);
+  for (const effort of ['high', 'low']) {
+    const variant = picker.models[`magpie/selected-${effort}`];
+    assert.equal(variant.maxTokens, 16384);
+    assert.equal(variant.maxOutputTokens, 65536);
+  }
   assert.equal((await catalog.ensureAndResolve(row.model)).magpieModelId, 'selected');
   assert.equal(await catalog.ensureAndResolve('hidden'), null);
-  assert.equal(await catalog.ensureAndResolve('tiny'), null);
+  const tiny = picker.models['magpie/tiny'];
+  assert.equal(tiny.maxTokens, 100);
+  assert.equal(tiny.maxOutputTokens, 25);
+  assert.equal((await catalog.ensureAndResolve(tiny.model)).magpieModelId, 'tiny');
 
   // A same-length change must be visible without waiting for the gateway TTL.
   state.models[0].id = 'replaced';
   writeFileSync(agentStateFile, JSON.stringify(state));
   utimesSync(agentStateFile, 1, 1);
-  assert.equal(await catalog.ensureAndResolve('gemini-api://selected@high'), null);
+  assert.equal(await catalog.ensureAndResolve('magpie/selected-high'), null);
   assert.equal(catalog.resolveModel(row.model), null);
   assert.equal(catalog.ownsIdentifier(row.model), true);
   assert.equal(catalog.resolveModel('replaced').magpieModelId, 'replaced');
@@ -735,7 +739,7 @@ test('agent state is the only allowlist, changes immediately, and clears all rou
   assert.deepEqual(catalog.getAgentStatus(), {
     exists: false, enabled: false, connected: false, mode: 'disconnected', modelCount: 0, gatewayUrl: magpieUrl,
   });
-  assert.equal(catalog.slotsCount, 4);
+  assert.equal(catalog.slotsCount, 5);
   assert.equal(catalog.agentGatewayUrl, null);
   assert.deepEqual(await catalog.mergeAvailableModels(native), native);
   assert.equal(calls, 0);
@@ -749,7 +753,7 @@ test('only missing agent state allows standalone gateway discovery, including du
     magpieUrl, agentStateFile, allowGatewayFallback: true,
     fetchImpl: async () => { calls++; return new Promise(resolve => { resolveFetch = resolve; }); },
   });
-  const pending = catalog.ensureAndResolve('gemini-api://hidden');
+  const pending = catalog.ensureAndResolve('magpie/hidden');
   writeFileSync(agentStateFile, JSON.stringify({ enabled: true, models: [{ id: 'allowed' }] }));
   resolveFetch(Response.json({ data: [{ id: 'hidden' }] }));
   assert.equal(await pending, null);
@@ -764,7 +768,7 @@ test('only missing agent state allows standalone gateway discovery, including du
     assert.equal(catalog.agentGatewayUrl, null);
   }
   writeFileSync(agentStateFile, 'bad JSON');
-  assert.equal(await catalog.ensureAndResolve('gemini-api://allowed'), null);
+  assert.equal(await catalog.ensureAndResolve('magpie/allowed'), null);
   assert.equal(catalog.getAgentStatus().enabled, null);
   assert.equal(catalog.getAgentStatus().exists, true);
   assert.equal(calls, 1);
@@ -828,9 +832,9 @@ test('persistent owners survive cold starts, hash collisions, removal and learne
   assert.equal(await replacement.ensureAndResolve(slot), null);
   const retired = restart();
   assert.equal(retired.slotsCount, 2);
-  assert.equal(retired.isOwnedModelIdentifier(slot), true);
+  assert.equal(retired.ownsIdentifier(slot), true);
   assert.equal(await retired.ensureAndResolve(slot), null);
-  assert.equal(retired.isOwnedModelIdentifier('MODEL_PLACEHOLDER_M336'), false);
+  assert.equal(retired.ownsIdentifier('MODEL_PLACEHOLDER_M336'), false);
   rows.push({ id: 'collision-521' });
   const restoredCatalog = restart();
   const restoredPicker = await restoredCatalog.mergeAvailableModels({ models: {} });
@@ -865,36 +869,39 @@ test('an exhausted pool reclaims only the oldest inactive binding and never evic
   for (const [key, row] of Object.entries(updated.models)) assert.equal(full.models[key].model, row.model);
 });
 
-test('expired gemini-api aliases refresh and stay locally owned after removal or gateway failure', async () => {
+test('expired picker keys stay locally owned after removal or gateway failure', async () => {
   let rows = [{ id: 'foo', efforts: ['high'] }];
   const catalog = createCatalogManager({ magpieUrl, cacheTtlMs: 0, fetchImpl: async () => {
     if (!rows) throw new Error('offline');
     return Response.json({ data: rows });
   } });
-  const wire = 'gemini-api://foo@high';
-  assert.equal((await catalog.ensureAndResolve(wire)).magpieModelId, 'foo');
+  const key = 'magpie/foo-high';
+  assert.equal((await catalog.ensureAndResolve(key)).magpieModelId, 'foo');
   rows = [];
-  assert.equal(await catalog.ensureAndResolve(wire), null);
-  assert.equal(catalog.ownsIdentifier(wire), true);
+  assert.equal(await catalog.ensureAndResolve(key), null);
+  assert.equal(catalog.ownsIdentifier(key), true);
   rows = null;
-  assert.equal(await catalog.ensureAndResolve(wire), null);
-  assert.equal(catalog.ownsIdentifier(wire), true);
-  await catalog.mergeAvailableModels({ models: { google: { modelUrl: wire } } });
-  assert.equal(catalog.ownsIdentifier(wire), false);
+  assert.equal(await catalog.ensureAndResolve(key), null);
+  assert.equal(catalog.ownsIdentifier(key), true);
+  await catalog.mergeAvailableModels({ models: { [key]: { model: 'GOOGLE' } } });
+  assert.equal(catalog.ownsIdentifier(key), false);
 });
 
-test('catalog filters short contexts and bounds output limits for gateway and Gemini metadata', async () => {
+test('catalog passes through gateway and Gemini token limits and defaults invalid fields independently', async () => {
   const rows = [
-    { id: 'too-small', context_window: 15999 }, { id: 'zero', context: 0 }, { id: 'defaults' },
-    { id: 'minimum', max_input_tokens: 16000, max_output_tokens: 1 },
-    { id: 'odd', context_length: '16001', max_output_tokens: '65536' },
+    { id: 'short', context_window: 12000, max_output_tokens: 9000 },
+    { id: 'minimum', max_input_tokens: 1, max_output_tokens: 1 },
+    { id: 'strings', context_length: '16001', max_output_tokens: '65536' },
     { name: 'models/gemini', inputTokenLimit: 16384, outputTokenLimit: 65536 },
+    { id: 'missing' }, { id: 'zero', context: 0, output: 50 }, { id: 'negative', context: 300, output: -1 },
+    { id: 'invalid', context: 'unknown', output: 1.5 },
+    { id: 'unsafe', context: Number.MAX_SAFE_INTEGER + 1, output: '9007199254740992' },
   ];
   const catalog = catalogWith(async () => Response.json({ data: rows }));
   const picker = await catalog.mergeAvailableModels({ models: {} });
   assert.deepEqual(Object.values(picker.models).map(row => [row.displayName, row.maxTokens, row.maxOutputTokens]), [
-    ['defaults', 200000, 32768], ['minimum', 16000, 1024], ['odd', 16001, 8000], ['gemini', 16384, 8192],
+    ['short', 12000, 9000], ['minimum', 1, 1], ['strings', 16001, 65536], ['gemini', 16384, 65536],
+    ['missing', 200000, 32768], ['zero', 200000, 50], ['negative', 300, 32768],
+    ['invalid', 200000, 32768], ['unsafe', 200000, 32768],
   ]);
-  const filtered = catalogWith(async () => Response.json({ data: [rows[0]] }));
-  assert.deepEqual(await filtered.getMagpieModels(), []);
 });

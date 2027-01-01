@@ -324,7 +324,7 @@ test('Go multiplexes byte-exact responses, with four initial credits, duplicate 
   await assert.rejects(client.request({ path: '/closed' }), { code: 'CLOSED' })
 })
 
-test('Go propagates aborts before and after headers, stream cancellation, and per-call idle timeouts', {
+test('Go propagates aborts and stream cancellation and only times out requests with an explicit limit', {
   timeout: 120_000,
 }, async t => {
   const received = new Map(), closed = new Map()
@@ -334,7 +334,15 @@ test('Go propagates aborts before and after headers, stream cancellation, and pe
     if (req.url === '/ok') return res.end('ok')
     if (req.url.startsWith('/body')) res.write('first')
   })
-  const client = transport(t, { upstream, binaryPathOverride: helper() })
+  let write
+  const client = transport(t, {
+    upstream, binaryPathOverride: helper(),
+    spawnImpl(...args) {
+      const child = spawn(...args)
+      write = t.mock.method(child.stdin, 'write')
+      return child
+    },
+  })
   await assert.rejects(client.request({ path: '/invalid', signal: AbortSignal.abort() }), { name: 'AbortError' })
   for (const path of ['/headers', '/body', '/body-cancel']) {
     const controller = new AbortController()
@@ -361,6 +369,10 @@ test('Go propagates aborts before and after headers, stream cancellation, and pe
   await assert.rejects(bytes(stalled), { code: 'TIMEOUT' })
   assert.equal((await bytes(await client.request({ path: '/ok' }))).toString(), 'ok')
   assert.equal(client.getStatus().activeTransport, 'go')
+  const requests = write.mock.calls.map(call => JSON.parse(call.arguments[0])).filter(frame => frame.type === 'req')
+  assert.deepEqual(Object.fromEntries(requests.map(({ path, timeoutMs }) => [path, timeoutMs])), {
+    '/headers': 0, '/body': 0, '/body-cancel': 0, '/hung': 80, '/body-timeout': 100, '/ok': 0,
+  })
 })
 
 test('Go failure rejects active streams and POSTs without replay, warns once and bounds restarts', {

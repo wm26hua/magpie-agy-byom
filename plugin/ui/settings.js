@@ -1,5 +1,5 @@
 const byId = id => document.getElementById(id)
-const numbers = [...document.querySelectorAll('input[type="number"]')]
+const numbers = [byId('gatewayPort'), byId('catalogCacheTtlMs')]
 const mode = byId('shellMode')
 const modes = ['app', 'all', 'off']
 const transport = byId('googleTransport')
@@ -36,7 +36,7 @@ function fill(options) {
     const value = options?.[input.id]
     input.value = valid(input, value) ? value : input.defaultValue
   }
-  mode.value = modes.includes(options?.shellMode) ? options.shellMode : options?.autoConfigureShellHook === false ? 'off' : 'app'
+  mode.value = modes.includes(options?.shellMode) ? options.shellMode : 'app'
   transport.value = options?.googleTransport === 'fetch' ? 'fetch' : 'auto'
   signatures.checked = options?.thoughtSignatureStore !== false
 }
@@ -68,9 +68,7 @@ async function save() {
   }
   byId('fields').disabled = true
   try {
-    const next = { ...await magpie.options.get(), ...values }
-    delete next.autoConfigureShellHook
-    await magpie.options.set(next)
+    await magpie.options.set({ ...await magpie.options.get(), ...values })
     notify('已保存。Magpie 重新加载插件后，请重启 Antigravity。使用 agy 时请新开终端。', 'Saved. Restart Antigravity after Magpie reloads the plugin. Open a new terminal for agy.')
   } catch {
     notify('无法保存设置，请重试。', 'Could not save settings. Please try again.', true)

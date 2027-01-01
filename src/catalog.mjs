@@ -5,6 +5,11 @@ import { privateFileStat, readPrivateJson, savePrivateJson } from './signatures.
 const LEVEL = { low: 1, medium: 2, high: 3, xhigh: 4, max: 4, ultra: 4 };
 const LABEL = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh', max: 'Max', ultra: 'Ultra' };
 
+function tokenLimit(value, fallback) {
+  const limit = typeof value === 'string' ? Number(value) : value;
+  return Number.isSafeInteger(limit) && limit > 0 ? limit : fallback;
+}
+
 function normalizeModel(row) {
   const name = row?.id ?? row?.name;
   if (typeof name !== 'string') return null;
@@ -20,16 +25,13 @@ function normalizeModel(row) {
   const defaultEffort = efforts.includes(candidate) ? candidate : efforts.includes('high') ? 'high' : efforts[0] ?? '';
   // Gemini discovery uses name for the resource path and displayName for its label.
   const label = row.magpie_label || row.display_name || (row.id ? row.name : row.displayName);
-  const context = Number(row.context ?? row.context_window ?? row.context_length ?? row.max_input_tokens ?? row.inputTokenLimit);
-  if (context < 16_000) return null;
-  const contextWindow = Number.isSafeInteger(context) ? context : 200_000;
-  const output = Number(row.output ?? row.max_output_tokens ?? row.outputTokenLimit);
-  const outputLimit = Number.isSafeInteger(output) ? output : 32_768;
+  const context = row.context ?? row.context_window ?? row.context_length ?? row.max_input_tokens ?? row.inputTokenLimit;
+  const output = row.output ?? row.max_output_tokens ?? row.outputTokenLimit;
   return {
     id,
     displayName: typeof label === 'string' && label ? label : id,
-    contextWindow,
-    maxOutputTokens: Math.max(1024, Math.min(outputLimit, Math.floor(contextWindow / 2))),
+    contextWindow: tokenLimit(context, 200_000),
+    maxOutputTokens: tokenLimit(output, 32_768),
     supportsImages: Boolean(row.images ?? row.modalities?.input?.includes?.('image') ?? row.supportsImages ?? row.supports_images),
     efforts,
     defaultEffort,
@@ -179,14 +181,19 @@ function appendToPicker(doc, keys) {
   for (const key of keys) if (!seen.has(key)) ids.push(key);
 }
 
+const URI_SCHEME = /^[a-z][a-z\d+.-]*:\/\//i;
+
 function normalizeIdentifier(value) {
-  return value.replace(/^gemini-api:\/\//, '').replace(/^models\//, '');
+  return value.replace(/^models\//, '');
 }
 
 function nativeIdentifiers(doc) {
   const ids = new Set();
   function reserve(value) {
-    if (typeof value === 'string') ids.add(normalizeIdentifier(value));
+    if (typeof value !== 'string') return;
+    ids.add(normalizeIdentifier(value));
+    // Native URLs also reserve their resource IDs against raw Magpie aliases.
+    if (URI_SCHEME.test(value)) ids.add(normalizeIdentifier(value.replace(URI_SCHEME, '')));
   }
   reserve(doc.defaultAgentModelId);
   for (const key of Object.keys(doc.groupedModels ?? {})) reserve(key);
@@ -318,19 +325,6 @@ export class ModelCatalog {
     return this.#pending;
   }
 
-  async getDirectModels() {
-    await this.getMagpieModels();
-    const defaults = new Map();
-    for (const route of this.#routes.values()) {
-      if (!defaults.has(route.magpieModelId)) defaults.set(route.magpieModelId, route);
-    }
-    return this.#models.flatMap(model => {
-      const route = defaults.get(model.id);
-      if (!route) return [];
-      return this.#lookup(model.id) === route ? model : { ...model, id: route.catalogKey };
-    });
-  }
-
   #index() {
     const routes = new Map();
     const used = new Set(this.#native);
@@ -438,23 +432,18 @@ export class ModelCatalog {
 
   #lookup(identifier) {
     if (typeof identifier !== 'string') return null;
-    const raw = identifier.replace(/^gemini-api:\/\//, '');
     const key = normalizeIdentifier(identifier);
     if (this.#native?.has(key)) return null;
     if (this.#slots.owns(key)) return this.#aliases.get(key) ?? null;
-    return this.#aliases.get(raw) ?? this.#aliases.get(key) ?? null;
+    return this.#aliases.get(identifier) ?? this.#aliases.get(key) ?? null;
   }
 
   ownsIdentifier(identifier) {
     if (typeof identifier !== 'string') return false;
     const key = normalizeIdentifier(identifier);
     if (this.#native?.has(key)) return false;
-    return identifier.startsWith('gemini-api://') || key.startsWith('magpie/') ||
-      key.startsWith(this.modelPrefix) || this.#slots.owns(key);
-  }
-
-  isOwnedModelIdentifier(identifier) {
-    return this.ownsIdentifier(identifier);
+    // Model URLs outside the native catalog must never fall through to Google.
+    return URI_SCHEME.test(key) || key.startsWith('magpie/') || key.startsWith(this.modelPrefix) || this.#slots.owns(key);
   }
 
   async ensureAndResolve(identifier) {

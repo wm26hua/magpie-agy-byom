@@ -27,7 +27,6 @@ export function readPrivateJson(file, stat = privateFileStat(file)) {
 }
 
 export function savePrivateJson(file, data) {
-  if (!file) return true;
   let temp;
   try {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
@@ -71,13 +70,9 @@ function fingerprint(fields) {
 }
 
 function callKeys(call, scope) {
-  const { sessionId, baseModelId, modelRef } = scope ?? {};
-  // Resolved catalog IDs are literal. Only a wire reference can carry an
-  // optional effort level that should be removed before matching history.
-  const model = baseModelId ?? (nonempty(modelRef) && modelRef.replace(/^gemini-api:\/\//, '').replace(/^models\//, '')
-    .replace(/[@:](none|low|medium|high|xhigh|max|ultra)$/i, ''));
-  if (!nonempty(sessionId) || !nonempty(model) || !nonempty(call.name)) return [];
-  const fields = [sessionId, model, call.name, call.args ?? {}];
+  const { sessionId, baseModelId } = scope ?? {};
+  if (!nonempty(sessionId) || !nonempty(baseModelId) || !nonempty(call.name)) return [];
+  const fields = [sessionId, baseModelId, call.name, call.args ?? {}];
   const withoutId = fingerprint(fields);
   if (call.id == null || call.id === '') return [withoutId];
   if (!nonempty(call.id)) return [];

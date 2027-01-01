@@ -12,10 +12,6 @@ import { getTransportBinaryStatus } from './google-transport.mjs'
 import { createCatalogManager, fetchMagpieModels } from './catalog.mjs'
 import { readPrivateJson } from './signatures.mjs'
 
-// Only clear the exact AICode endpoint used by minhdevtry/agy-byom.
-const AGY_BYOM_AICODE_URL = 'http://127.0.0.1:24180'
-// Retain the old sentinel solely to validate pre-upgrade Windows recovery journals.
-const LEGACY_GEMINI_API_KEY = 'magpie-agy-byom-local'
 const OPEN = '# >>> magpie-agy-byom >>>'
 const CLOSE = '# <<< magpie-agy-byom <<<'
 const HOOK = `${OPEN}
@@ -88,9 +84,6 @@ if ${gate}[ -f "$HOME/.config/magpie-agy-byom/enabled" ] && (
   esac
 ); then
   export CLOUD_CODE_URL="${origin}"
-  if [ "\${AICODE_ENDPOINT_URL:-}" = '${AGY_BYOM_AICODE_URL}' ]; then
-    unset AICODE_ENDPOINT_URL
-  fi
 fi
 `
 }
@@ -169,7 +162,7 @@ function readState(paths) {
   return { snap, state }
 }
 
-// A later host can inherit a different SHELL. A v1 login-only record is also valid.
+// A later host can inherit a different SHELL. App mode uses only the login profile.
 function installedProfiles(paths, state) {
   const profiles = new Map()
   function add(record, names) {
@@ -203,11 +196,10 @@ function saveProfile(dir, login, newLogin, separator) {
 }
 
 const WINDOWS_INSTANCE = randomUUID()
-const LEGACY_KEYS = ['GOOGLE_GEMINI_BASE_URL', 'GEMINI_API_KEY']
-const WINDOWS_KEYS = ['CLOUD_CODE_URL', ...LEGACY_KEYS, 'AICODE_ENDPOINT_URL']
+const WINDOWS_READ = { action: 'read', names: ['CLOUD_CODE_URL'] }
 
 const absent = { existed: false, value: null, kind: null }
-const literal = value => value === null ? absent : { existed: true, value, kind: 'REG_SZ' }
+const literal = value => ({ existed: true, value, kind: 'REG_SZ' })
 const sameValue = (a, b) => a.existed === b.existed && a.kind === b.kind && a.value === b.value
 
 // The script is constant. Raw values, including unexpanded %references%, travel
@@ -236,9 +228,9 @@ function Same-Value($a, $b) {
 }
 $result = @{}
 $notify = $false
-foreach ($name in 'CLOUD_CODE_URL','GOOGLE_GEMINI_BASE_URL','GEMINI_API_KEY','AICODE_ENDPOINT_URL') {
-  $change = $request.changes.$name
-  if (-not $change -and $request.names -notcontains $name) { continue }
+$name = 'CLOUD_CODE_URL'
+$change = $request.changes.$name
+if ($change -or $request.names -contains $name) {
   $current = Read-Value $name
   if ($change -and (Same-Value $current $change.expected)) {
     $target = $change.target
@@ -251,15 +243,14 @@ foreach ($name in 'CLOUD_CODE_URL','GOOGLE_GEMINI_BASE_URL','GEMINI_API_KEY','AI
       $notify = $true
     } else {
       [Environment]::SetEnvironmentVariable($name, $target.value, 'User')
-      $notify = $false
     }
     $current = Read-Value $name
     if (-not (Same-Value $current $target)) { throw 'Environment write failed' }
   }
   $result[$name] = $current
 }
-# Ordinary User writes already broadcast WM_SETTINGCHANGE. Notify Explorer if
-# the final update was instead an exact raw registry restoration.
+# Ordinary User writes already broadcast WM_SETTINGCHANGE. Notify Explorer
+# after restoring an exact raw registry value.
 if ($notify) {
   Add-Type -Namespace Magpie -Name Notifications -MemberDefinition '
     [System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
@@ -279,31 +270,30 @@ function registryValue(raw) {
 function windowsRequest({ homeDir, env = process.env, execFileImpl, execFileSyncImpl, signal }, request, sync = false) {
   // A different --home never redirects HKCU. Only injected test doubles can
   // service a request outside the actual Windows user's profile.
-  const useSync = sync || (!execFileImpl && !!execFileSyncImpl)
-  const run = useSync ? execFileSyncImpl ?? execFileSync : execFileImpl ?? execFile
+  const run = sync ? execFileSyncImpl ?? execFileSync : execFileImpl ?? execFile
   if ((run === execFile || run === execFileSync) && (process.platform !== 'win32' || homeDir !== os.homedir())) {
     throw new Error('Windows environment access requires the current Windows user profile.')
   }
   const args = ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_SCRIPT]
   const options = {
-    encoding: 'utf8', shell: false, windowsHide: true, stdio: 'pipe', timeout: useSync ? 1800 : 3000,
+    encoding: 'utf8', shell: false, windowsHide: true, stdio: 'pipe', timeout: sync ? 1800 : 3000,
     env: scopedPowerShellEnv(env, { MAGPIE_AGY_BYOM_ENV_REQUEST: JSON.stringify(request) }),
   }
   const failed = () => { throw new Error('Could not update or read the Windows user environment. Run doctor and retry.') }
   const parse = output => {
     const raw = JSON.parse(String(output.stdout ?? output).trim())
     if (!isRecord(raw)) failed()
-    return Object.fromEntries(WINDOWS_KEYS.map(name => [name, registryValue(raw[name])]))
+    return registryValue(raw.CLOUD_CODE_URL)
   }
   signal?.throwIfAborted()
   try {
-    if (useSync) return parse(run('powershell.exe', args, options))
+    if (sync) return parse(run('powershell.exe', args, options))
     return promisify(run)('powershell.exe', args, { ...options, signal }).then(parse).catch(failed)
   } catch { failed() }
 }
 
-function windowsEntries(state) {
-  if (!state.windowsEnv) return {}
+function windowsEntry(state) {
+  if (!state.windowsEnv) return
   const { instanceId, entries } = state.windowsEnv
   const invalid = () => { throw new Error('Invalid Windows recovery journal.') }
   const validEndpoint = value => {
@@ -311,115 +301,79 @@ function windowsEntries(state) {
     return url && isLoopback(url.hostname) && value === `http://${url.hostname}:${url.port || 80}`
   }
   if (typeof instanceId !== 'string' || !instanceId || !isRecord(entries)) invalid()
-  for (const [name, entry] of Object.entries(entries)) {
-    if (!WINDOWS_KEYS.includes(name) || !isRecord(entry?.baseline)) invalid()
-    const baseline = registryValue(entry.baseline)
-    if (name === 'AICODE_ENDPOINT_URL') {
-      if (entry.applied !== null || baseline.value !== AGY_BYOM_AICODE_URL || entry.previousApplied !== undefined) invalid()
-    } else if (name === 'GEMINI_API_KEY') {
-      if (entry.applied !== LEGACY_GEMINI_API_KEY || entry.previousApplied !== undefined) invalid()
-    } else if (!validEndpoint(entry.applied) || (entry.previousApplied !== undefined && !validEndpoint(entry.previousApplied))) {
-      invalid()
-    }
-  }
-  return entries
+  const entry = entries.CLOUD_CODE_URL
+  if (entry === undefined) return
+  if (!isRecord(entry?.baseline) || !validEndpoint(entry.applied) ||
+      (entry.previousApplied !== undefined && !validEndpoint(entry.previousApplied))) invalid()
+  return { ...entry, baseline: registryValue(entry.baseline) }
 }
 
-async function planWindowsEnv(options, state, origin) {
-  const previous = windowsEntries(state)
-  // No fresh install needs to read the user's Gemini key or base URL.
-  const names = WINDOWS_KEYS.filter(name => !LEGACY_KEYS.includes(name) || previous[name])
-  const current = await windowsRequest(options, { action: 'read', names })
-  options.signal?.throwIfAborted()
-  const entries = {}
-  const changes = {}
-  for (const name of WINDOWS_KEYS) {
-    const before = current[name]
-    const prior = previous[name]
-    const owned = prior && (sameValue(before, literal(prior.applied)) ||
-      (prior.previousApplied && sameValue(before, literal(prior.previousApplied))))
-    if (LEGACY_KEYS.includes(name)) {
-      // Drop old ownership only after the raw baseline has been restored. A crash
-      // between writes must leave rollback able to finish the migration.
-      if (owned && !sameValue(before, prior.baseline)) {
-        entries[name] = prior
-        changes[name] = { expected: before, target: registryValue(prior.baseline) }
-      }
-      continue
-    }
-    const applied = name === 'AICODE_ENDPOINT_URL' ? null : origin
-    if (!owned && applied === null && before.value !== AGY_BYOM_AICODE_URL) continue
-    const target = literal(applied)
-    // Do not adopt an unrelated identical value or reclaim someone else's edit.
-    if (!owned && prior && !sameValue(before, prior.baseline)) {
-      entries[name] = prior
-      continue
-    }
-    if (!owned && sameValue(before, target)) continue
-    entries[name] = { baseline: owned ? prior.baseline : before, applied }
-    if (!sameValue(before, target)) {
-      changes[name] = { expected: before, target }
-      // A crash during a port change can leave either managed URL in HKCU.
-      if (owned) entries[name].previousApplied = before.value
-    }
-  }
-  return { journal: { instanceId: options.instanceId, entries }, changes }
+function planWindowsEnv(prior, before, origin) {
+  const owned = prior && (sameValue(before, literal(prior.applied)) ||
+    (prior.previousApplied && sameValue(before, literal(prior.previousApplied))))
+  const target = literal(origin)
+  // Do not adopt an unrelated identical value or reclaim someone else's edit.
+  if (!owned && prior && !sameValue(before, prior.baseline)) return { entry: prior }
+  if (!owned && sameValue(before, target)) return {}
+  const entry = { baseline: owned ? prior.baseline : before, applied: origin }
+  if (sameValue(before, target)) return { entry }
+  // A crash during a port change can leave either managed URL in HKCU.
+  if (owned) entry.previousApplied = before.value
+  return { entry, change: { expected: before, target } }
 }
 
 async function applyWindowsEnv(options, { snap, state }, origin) {
-  const { journal, changes } = await planWindowsEnv(options, state, origin)
+  const prior = windowsEntry(state)
+  const before = await windowsRequest(options, WINDOWS_READ)
   options.signal?.throwIfAborted()
+  const { entry, change } = planWindowsEnv(prior, before, origin)
   privateDirectory(path.dirname(snap.file))
   // Persist the first raw baseline and owner before the first HKCU mutation.
-  const next = { version: 1, shellMode: options.shellMode, windowsEnv: journal }
+  const entries = entry ? { CLOUD_CODE_URL: entry } : {}
+  const next = { version: 1, shellMode: options.shellMode, windowsEnv: { instanceId: options.instanceId, entries } }
   const text = json(next)
   commit([[snap, text, 0o600]])
-  const updates = Object.entries(changes)
-  if (updates.length) {
+  if (change) {
     // Windows can report writable files as 0666 even when created with 0600.
-    const pending = { ...snapshot(snap.file), text }
-    const after = await windowsRequest(options, { action: 'apply', changes })
-    if (updates.some(([name, change]) => !sameValue(after[name], change.target))) {
+    const pending = entry.previousApplied && { ...snapshot(snap.file), text }
+    const after = await windowsRequest(options, { action: 'apply', changes: { CLOUD_CODE_URL: change } })
+    if (!sameValue(after, change.target)) {
       throw new Error('Windows environment changed during setup. Run doctor and retry.')
     }
-    for (const [name] of updates) {
-      if (LEGACY_KEYS.includes(name)) delete journal.entries[name]
-      else delete journal.entries[name].previousApplied
+    if (pending) {
+      delete entry.previousApplied
+      replace(pending, json(next), 0o600)
     }
-    const finalized = json(next)
-    if (text !== finalized) replace(pending, finalized, 0o600)
   }
-  return Object.keys(journal.entries).length > 0
+  return !!entry
 }
 
 function restoreWindowsEnv(options, { snap, state }, sync) {
-  const entries = Object.entries(windowsEntries(state))
+  const entry = windowsEntry(state)
+  if (!entry) {
+    replace(snap, null)
+    return true
+  }
+  const { baseline, applied, previousApplied } = entry
   function request(payload, next) {
     const result = windowsRequest(options, payload, sync)
-    return sync ? next(result) : Promise.resolve(result).then(next)
+    return sync ? next(result) : result.then(next)
   }
   function restore(current) {
-    const changes = {}
-    for (const [name, { baseline, applied, previousApplied }] of entries) {
-      const oldPort = previousApplied && sameValue(current[name], literal(previousApplied))
-      changes[name] = { expected: literal(oldPort ? previousApplied : applied), target: registryValue(baseline) }
-    }
-    // PowerShell rechecks ownership immediately before each mutation. A retry
-    // after an interrupted restore skips keys that no longer match our value.
+    const oldPort = previousApplied && sameValue(current, literal(previousApplied))
+    const expected = literal(oldPort ? previousApplied : applied)
+    const changes = { CLOUD_CODE_URL: { expected, target: baseline } }
+    // PowerShell rechecks ownership immediately before writing to preserve user edits.
     return request({ action: 'restore', changes }, after => {
-      for (const [name, { expected, target }] of Object.entries(changes)) {
-        if (sameValue(after[name], expected) && !sameValue(after[name], target)) {
-          throw new Error('Windows environment restoration is incomplete. Retry rollback.')
-        }
+      if (sameValue(after, expected) && !sameValue(after, baseline)) {
+        throw new Error('Windows environment restoration is incomplete. Retry rollback.')
       }
       replace(snap, null)
       return true
     })
   }
-  // Normal shutdown uses just one child process. Only interrupted port changes
-  // need a preliminary read to distinguish the two possible owned endpoints.
-  const names = entries.filter(([, entry]) => entry.previousApplied).map(([name]) => name)
-  return names.length ? request({ action: 'read', names }, restore) : restore()
+  // Only an interrupted port change needs a read to distinguish the two owned endpoints.
+  return previousApplied ? request(WINDOWS_READ, restore) : restore()
 }
 
 export function cleanupWindowsEnvSync({
@@ -452,11 +406,11 @@ function removeProfiles(profiles, backupsDir, restoreBackup) {
 
 export async function applyBridge({
   homeDir = os.homedir(), env = process.env, port = DEFAULT_CONFIG.port, host = DEFAULT_CONFIG.host,
-  dryRun = false, skipHealthCheck = false, fetchImpl = fetch, shellMode, autoConfigureShellHook,
-  platform = process.platform, execFileImpl, execFileSyncImpl, instanceId = WINDOWS_INSTANCE, signal,
+  dryRun = false, skipHealthCheck = false, fetchImpl = fetch, shellMode,
+  platform = process.platform, execFileImpl, instanceId = WINDOWS_INSTANCE, signal,
 } = {}) {
-  const mode = resolveShellMode({ shellMode, autoConfigureShellHook })
-  const context = { homeDir, env, platform, execFileImpl, execFileSyncImpl, signal }
+  const mode = resolveShellMode(shellMode)
+  const context = { homeDir, env, platform, execFileImpl, signal }
   // Turning off setup must remain possible while the bridge is offline.
   if (mode === 'off') {
     const result = await rollbackBridge({ ...context, dryRun })
@@ -537,13 +491,13 @@ function removeHook(file, record, backupsDir, restoreBackup = false) {
 
 export async function rollbackBridge({
   homeDir = os.homedir(), env = process.env, restoreBackup = false, dryRun = false,
-  platform = process.platform, execFileImpl, execFileSyncImpl, signal,
+  platform = process.platform, execFileImpl, signal,
 } = {}) {
   const paths = getPaths(path.resolve(homeDir), env, platform)
   if (platform === 'win32') {
     const saved = readState(paths)
     const rolledBack = !dryRun && !!saved.state.windowsEnv
-    if (rolledBack) await restoreWindowsEnv({ homeDir, env, execFileImpl, execFileSyncImpl, signal }, saved, false)
+    if (rolledBack) await restoreWindowsEnv({ homeDir, env, execFileImpl, signal }, saved, false)
     return { rolledBack, profileRestored: false, dryRun }
   }
 
@@ -591,7 +545,6 @@ function readStatus(paths, env, platform) {
   try {
     const { state, snap } = readState(paths)
     if (snap.text === null) shellMode = 'off'
-    else if (state.shellMode === undefined) shellMode = 'app' // legacy setup
     else if (isShellMode(state.shellMode)) shellMode = state.shellMode
   } catch {}
   const status = {
@@ -604,14 +557,9 @@ function readStatus(paths, env, platform) {
   return { status, gatewayUrl }
 }
 
-// Diagnostics expose counts and flags only, even on unreadable private files.
-export function getStatus({ homeDir, env, platform } = {}) {
-  return readStatus(getPaths(homeDir, env, platform), env, platform).status
-}
-
 export async function runDoctor({
   homeDir = os.homedir(), env = process.env, port, host, magpieUrl, fetchImpl = fetch,
-  platform = process.platform, execFileImpl, execFileSyncImpl,
+  platform = process.platform, execFileImpl,
 } = {}) {
   const paths = getPaths(homeDir, env, platform)
   const { status, gatewayUrl } = readStatus(paths, env, platform)
@@ -629,11 +577,10 @@ export async function runDoctor({
   let windowsEnvApplied = false, windowsEnvStale = false
   if (windows) {
     try {
-      const entries = Object.entries(windowsEntries(readState(paths).state))
-      if (entries.length) {
-        const names = entries.map(([name]) => name)
-        const current = await windowsRequest({ homeDir, env, execFileImpl, execFileSyncImpl }, { action: 'read', names })
-        windowsEnvApplied = entries.every(([name, entry]) => sameValue(current[name], literal(entry.applied)))
+      const entry = windowsEntry(readState(paths).state)
+      if (entry) {
+        const current = await windowsRequest({ homeDir, env, execFileImpl }, WINDOWS_READ)
+        windowsEnvApplied = sameValue(current, literal(entry.applied))
         windowsEnvStale = !windowsEnvApplied || !bridgeReachable
       }
     } catch { windowsEnvApplied = windowsEnvStale = null }
@@ -643,6 +590,6 @@ export async function runDoctor({
     nodeVersion: process.versions.node, nodeSupported: Number(process.versions.node.split('.')[0]) >= 22,
     magpieReachable: models !== null, modelCount: models?.length ?? 0, bridgeReachable,
     profileHook, enabled: windows ? windowsEnvApplied : present(paths.enabledFile),
-    ...status, magpieNativeTakeover: status.agentState.connected,
+    ...status,
   }
 }

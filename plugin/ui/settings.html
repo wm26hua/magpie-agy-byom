@@ -28,10 +28,6 @@
         <span class="control"><input id="gatewayPort" type="number" min="1024" max="65535" step="1" required value="3425" inputmode="numeric"></span>
       </label>
       <label>
-        <span><b data-en="Response and stream idle timeout">响应/流空闲超时</b><small data-en="Wait 5 seconds to 10 minutes for a response or the next chunk of a stream.">等待响应或下一个流式片段的时间上限。可设为 5 秒至 10 分钟。</small></span>
-        <span class="control"><input id="requestTimeoutMs" type="number" min="5000" max="600000" step="1" required value="120000" inputmode="numeric">ms</span>
-      </label>
-      <label>
         <span><b data-en="Model catalog cache">模型列表缓存时间</b><small data-en="Cache gateway discovery for 1 second to 5 minutes in standalone mode only. Agent model changes take effect on the next request.">仅在独立运行时缓存网关模型列表，可设为 1 秒至 5 分钟。智能体勾选的模型有变化时，下次请求立即生效。</small></span>
         <span class="control"><input id="catalogCacheTtlMs" type="number" min="1000" max="300000" step="1" required value="15000" inputmode="numeric">ms</span>
       </label>
@@ -58,7 +54,7 @@
       </label>
       <label class="hook">
         <span>
-          <b data-en="Restore matching tool call signatures">跨模型工具调用签名恢复</b>
+          <b data-en="Restore matching tool call signatures">工具调用签名恢复</b>
           <small data-en="Enabled by default. Locally saved signatures are restored only for matching calls in the same session and base model, even when reasoning effort changes.">默认开启。仅当会话、基础模型和工具调用都匹配时，才会恢复本机保存的签名。切换推理强度后仍可恢复。</small>
         </span>
         <input id="thoughtSignatureStore" type="checkbox" checked>

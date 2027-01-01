@@ -309,7 +309,7 @@ export function createGoogleTransport({
   }
   const ready = initialize()
 
-  async function request({ method = 'GET', path, headers = {}, bodyBuffer, timeoutMs = 120_000, signal }) {
+  async function request({ method = 'GET', path, headers = {}, bodyBuffer, timeoutMs = 0, signal }) {
     signal?.throwIfAborted()
     if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || /[\\#\x00-\x1f]/.test(path)) {
       throw new TypeError('Expected a relative Google request path.')
