@@ -101,6 +101,7 @@ func startSession(t *testing.T, handler http.HandlerFunc) *session {
 }
 
 func TestTLSHTTP11Only(t *testing.T) {
+	var seen *tls.ClientHelloInfo
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS.NegotiatedProtocol != "http/1.1" || r.Proto != "HTTP/1.1" {
 			t.Errorf("ALPN %q, HTTP %q", r.TLS.NegotiatedProtocol, r.Proto)
@@ -110,27 +111,60 @@ func TestTLSHTTP11Only(t *testing.T) {
 	server.TLS = &tls.Config{
 		NextProtos: []string{"h2", "http/1.1"},
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			if !slices.Equal(hello.SupportedProtos, []string{"http/1.1"}) {
-				t.Errorf("ClientHello offered %v", hello.SupportedProtos)
-			}
+			seen = hello
 			return nil, nil
 		},
 	}
 	server.StartTLS()
 	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	probe := func(client *http.Client) *tls.ClientHelloInfo {
+		seen = nil
+		res, err := client.Get(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if seen == nil {
+			t.Fatal("missing ClientHello")
+		}
+		return seen
+	}
+
 	client := newClient("")
 	defer client.CloseIdleConnections()
 	cfg := client.Transport.(*http.Transport).TLSClientConfig
 	if cfg.RootCAs != nil || cfg.MinVersion != tls.VersionTLS12 {
 		t.Fatal("unexpected TLS configuration")
 	}
-	cfg.RootCAs = x509.NewCertPool()
-	cfg.RootCAs.AddCert(server.Certificate())
-	res, err := client.Get(server.URL)
-	if err != nil {
-		t.Fatal(err)
+	cfg.RootCAs = roots
+	got := probe(client)
+
+	ref := &http.Client{Transport: &http.Transport{
+		TLSNextProto:    make(map[string]func(string, *tls.Conn) http.RoundTripper),
+		TLSClientConfig: &tls.Config{RootCAs: roots, NextProtos: []string{"http/1.1"}},
+	}}
+	defer ref.CloseIdleConnections()
+	want := probe(ref)
+
+	if !slices.Equal(got.SupportedProtos, []string{"http/1.1"}) ||
+		!slices.Equal(got.SupportedVersions, want.SupportedVersions) ||
+		!slices.Equal(got.CipherSuites, want.CipherSuites) ||
+		!slices.Equal(got.SupportedCurves, want.SupportedCurves) ||
+		!slices.Equal(got.SignatureSchemes, want.SignatureSchemes) ||
+		!slices.Equal(got.SupportedProtos, want.SupportedProtos) {
+		t.Fatalf("ClientHello mismatch:\ngot  versions=%v ciphers=%v curves=%v sigs=%v alpn=%v\nwant versions=%v ciphers=%v curves=%v sigs=%v alpn=%v",
+			got.SupportedVersions, got.CipherSuites, got.SupportedCurves, got.SignatureSchemes, got.SupportedProtos,
+			want.SupportedVersions, want.CipherSuites, want.SupportedCurves, want.SignatureSchemes, want.SupportedProtos)
 	}
-	res.Body.Close()
+	// Ensure go.mod stays on Go 1.27+ defaults (ML-KEM enabled, legacy SHA-1 disabled).
+	if !slices.Contains(got.SupportedCurves, tls.X25519MLKEM768) {
+		t.Fatalf("missing X25519MLKEM768 in %v", got.SupportedCurves)
+	}
+	if slices.Contains(got.SignatureSchemes, tls.PKCS1WithSHA1) || slices.Contains(got.SignatureSchemes, tls.ECDSAWithSHA1) {
+		t.Fatalf("unexpected SHA-1 signature scheme in %v", got.SignatureSchemes)
+	}
 }
 
 func TestHeadersBodyAndRedirect(t *testing.T) {

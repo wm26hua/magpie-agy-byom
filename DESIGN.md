@@ -81,7 +81,7 @@ Google 方向默认使用 `https://daily-cloudcode-pa.googleapis.com`，保留 G
 
 **HTTP 语义**　Go 使用系统信任根，最低 TLS 1.2，ALPN 仅声明 `http/1.1`，支持 `HTTPS_PROXY` 和 `NO_PROXY`。不自动添加压缩协商头或跟随重定向。原生响应保留压缩字节和 `Content-Encoding`。只在合并模型列表时解码 gzip 或 deflate 并移除旧的编码与长度。Google 错误、无法解码或没有新增模型的列表沿用原响应。`fetch()` 通常已解压响应，服务不会再次解压。
 
-**下载与构建**　优先查找 `MAGPIE_AGY_BYOM_GO_HELPER` 指定的可信本机程序，再查找 `~/.config/magpie-agy-byom/bin/` 中对应版本的文件。缺少程序时，默认从本项目 GitHub Release 读取 `checksums.txt` 和当前平台的单个压缩包，核对 SHA-256 和唯一文件名后原子安装。校验值来自同一 Release，用于检查完整性，信任仍取决于发布来源。`MAGPIE_AGY_BYOM_NO_DOWNLOAD=1` 可禁用下载并继续使用已有程序。仓库不提交编译产物，用 Node.js 22+、Go 1.22+ 运行 `npm run build:transport` 可[自行构建](./scripts/build-transport.mjs)。
+**下载与构建**　优先查找 `MAGPIE_AGY_BYOM_GO_HELPER` 指定的可信本机程序，再查找 `~/.config/magpie-agy-byom/bin/` 中对应版本的文件。缺少程序时，默认从本项目 GitHub Release 读取 `checksums.txt` 和当前平台的单个压缩包，核对 SHA-256 和唯一文件名后原子安装。校验值来自同一 Release，用于检查完整性，信任仍取决于发布来源。`MAGPIE_AGY_BYOM_NO_DOWNLOAD=1` 可禁用下载并继续使用已有程序。仓库不提交编译产物，用 Node.js 22+、Go 1.27+ 运行 `npm run build:transport` 可[自行构建](./scripts/build-transport.mjs)。
 
 插件属于第三方集成，转发 Google 凭据及访问内部接口可能受服务条款和组织政策限制。切换传输方式无法保证账号安全或持续兼容。
 
