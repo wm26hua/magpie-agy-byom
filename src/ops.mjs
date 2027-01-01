@@ -8,6 +8,8 @@ import { promisify } from 'node:util'
 import { loadConfig, DEFAULT_CONFIG, isLoopback } from './config.mjs'
 import { fetchMagpieModels } from './catalog.mjs'
 
+// Only clear the exact AICode endpoint used by minhdevtry/agy-byom.
+const AGY_BYOM_AICODE_URL = 'http://127.0.0.1:24180'
 const OPEN = '# >>> magpie-agy-byom >>>'
 const CLOSE = '# <<< magpie-agy-byom <<<'
 const HOOK = `${OPEN}
@@ -47,7 +49,7 @@ export function getPaths(homeDir = os.homedir(), env = process.env, platform) {
 }
 
 export function bridgeOrigin({ host, port }) {
-  if (!port) throw new Error('Use a nonzero bridge port for this command.')
+  if (!port) throw new Error('Use a nonzero listening port for this command.')
   return `http://${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${port}`
 }
 
@@ -67,7 +69,7 @@ if [ "\${ANTIGRAVITY_RESOLVING_ENVIRONMENT:-}" = 1 ] &&
    [ "$(command curl -q -fsS --max-time 0.5 --noproxy '*' -o /dev/null -w '%{http_code}' '${origin}/healthz' 2>/dev/null || printf failed)" = 200 ]; then
   export CLOUD_CODE_URL="${origin}"
   export GOOGLE_GEMINI_BASE_URL="${origin}"
-  if [ "\${AICODE_ENDPOINT_URL:-}" = 'http://127.0.0.1:24180' ]; then
+  if [ "\${AICODE_ENDPOINT_URL:-}" = '${AGY_BYOM_AICODE_URL}' ]; then
     unset AICODE_ENDPOINT_URL
   fi
 fi
@@ -95,7 +97,7 @@ function parseObject(snap) {
 
 function privateDirectory(dir) {
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  if (!lstatSync(dir).isDirectory()) throw new Error('The bridge directory must be a real directory.')
+  if (!lstatSync(dir).isDirectory()) throw new Error('The Antigravity BYOM state directory must be a real directory.')
   chmodSync(dir, 0o700)
 }
 
@@ -137,7 +139,7 @@ function readState(paths) {
   const state = parseObject(snap)
   const record = paths.profilePath ? state.profile : state.windowsEnv
   if (snap.text !== null && (state.version !== 1 || !isRecord(record))) {
-    throw new Error('Unsupported bridge state. Check the private backups before continuing.')
+    throw new Error('Unsupported Antigravity BYOM state. Check the private backups before continuing.')
   }
   return { snap, state }
 }
@@ -146,7 +148,7 @@ function readState(paths) {
 function installedProfile(paths, state) {
   if (!state.profile) return paths.profilePath
   const { name } = state.profile
-  if (!['.zlogin', '.bash_profile', '.profile'].includes(name)) throw new Error('Invalid login profile in bridge state.')
+  if (!['.zlogin', '.bash_profile', '.profile'].includes(name)) throw new Error('Invalid login profile in Antigravity BYOM state.')
   return path.join(path.dirname(paths.profilePath), name)
 }
 
@@ -173,7 +175,6 @@ function saveProfile(dir, login, newLogin, separator) {
 
 const WINDOWS_INSTANCE = randomUUID()
 const WINDOWS_KEYS = ['CLOUD_CODE_URL', 'GOOGLE_GEMINI_BASE_URL', 'AICODE_ENDPOINT_URL']
-const OLD_AICODE = 'http://127.0.0.1:24180'
 const absent = { existed: false, value: null, kind: null }
 const literal = value => value === null ? absent : { existed: true, value, kind: 'REG_SZ' }
 const sameValue = (a, b) => a.existed === b.existed && a.kind === b.kind && a.value === b.value
@@ -282,7 +283,7 @@ function windowsEntries(state) {
     if (!WINDOWS_KEYS.includes(name) || !isRecord(entry?.baseline)) invalid()
     const baseline = registryValue(entry.baseline)
     if (name === 'AICODE_ENDPOINT_URL') {
-      if (entry.applied !== null || baseline.value !== OLD_AICODE || entry.previousApplied !== undefined) invalid()
+      if (entry.applied !== null || baseline.value !== AGY_BYOM_AICODE_URL || entry.previousApplied !== undefined) invalid()
     } else if (!validEndpoint(entry.applied) || (entry.previousApplied !== undefined && !validEndpoint(entry.previousApplied))) {
       invalid()
     }
@@ -302,7 +303,7 @@ async function planWindowsEnv(options, state, origin) {
     const owned = prior && (sameValue(before, literal(prior.applied)) ||
       (prior.previousApplied && sameValue(before, literal(prior.previousApplied))))
     const applied = name === 'AICODE_ENDPOINT_URL' ? null : origin
-    if (!owned && applied === null && before.value !== OLD_AICODE) continue
+    if (!owned && applied === null && before.value !== AGY_BYOM_AICODE_URL) continue
     const target = literal(applied)
     // Do not adopt an unrelated identical value or reclaim someone else's edit.
     if (!owned && prior && !sameValue(before, prior.baseline)) {
@@ -411,7 +412,7 @@ export async function applyBridge({
 } = {}) {
   const origin = bridgeOrigin(loadConfig({ host, port }, {}))
   if (!dryRun && !skipHealthCheck && !(await healthy(origin, fetchImpl))) {
-    throw new Error(`No healthy bridge at ${origin}/healthz. Start the bridge with the same host and port, then retry apply.`)
+    throw new Error(`Antigravity BYOM did not pass the health check at ${origin}/healthz. Start the service with the same host and port, then retry apply.`)
   }
   const paths = getPaths(path.resolve(homeDir), env, platform)
   const saved = readState(paths)
@@ -461,7 +462,7 @@ function removeHook(file, record, backupsDir, restoreBackup = false) {
   if (unchanged && base) {
     if (base.sha256 === null) return [login, null]
     if (restoreBackup) {
-      if (path.dirname(base.dir) !== backupsDir) throw new Error('Invalid backup location in bridge state.')
+      if (path.dirname(base.dir) !== backupsDir) throw new Error('Invalid backup location in Antigravity BYOM state.')
       const backup = snapshot(path.join(base.dir, path.basename(file)))
       if (digest(backup.text) !== base.sha256) throw new Error('Backup checksum mismatch. Retry rollback without --restore-backup.')
       return [login, backup.text, base.mode]

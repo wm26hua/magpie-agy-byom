@@ -20,7 +20,7 @@ const FETCH_BLOCKED_PORTS = new Set([
 ]);
 
 export async function listenLoopback(server, port, host) {
-  if (!isLoopback(host)) throw new Error('Bridge host must be a loopback address');
+  if (!isLoopback(host)) throw new Error('The listening address must be a loopback address');
   for (let attempt = 0; attempt < 8; attempt++) {
     server.listen(port, host);
     await once(server, 'listening');
@@ -57,7 +57,7 @@ async function readEnvelope(req, res) {
     size += chunk.length;
     if (size > MAX_ENVELOPE_BYTES) {
       req.resume();
-      fail(res, 413, 'Request exceeds the bridge size limit', 'RESOURCE_EXHAUSTED');
+      fail(res, 413, 'Request exceeds the size limit', 'RESOURCE_EXHAUSTED');
       return null;
     }
     chunks.push(chunk);
@@ -92,7 +92,7 @@ export function createBridgeServer(options = {}) {
   if (new Set(upstreamPorts).size !== upstreamPorts.length) {
     throw new Error('Official and Magpie endpoints must use separate loopback ports');
   }
-  if (upstreamPorts.includes(config.port)) throw new Error('Bridge port must differ from upstream ports');
+  if (upstreamPorts.includes(config.port)) throw new Error('The listening port must differ from upstream ports');
   const fetchImpl = options.fetchImpl ?? fetch;
   const catalog = new ModelCatalog({
     magpieUrl: config.magpieUrl,
@@ -151,7 +151,7 @@ export function createBridgeServer(options = {}) {
       return relay(await magpie(target), res, signal);
     }
 
-    if (!/^\/v1internal[:/]/.test(path)) return fail(res, 404, 'Unknown bridge endpoint', 'NOT_FOUND');
+    if (!/^\/v1internal[:/]/.test(path)) return fail(res, 404, 'Unknown endpoint', 'NOT_FOUND');
     if (method === 'POST' && path === '/v1internal:fetchAvailableModels') {
       const response = await official();
       if (!response.ok || !response.body) return relay(response, res, signal);
@@ -218,7 +218,7 @@ export function createBridgeServer(options = {}) {
       await listenLoopback(server, config.port, config.host);
       if (upstreamPorts.includes(server.address().port)) {
         await stop();
-        throw new Error('Bridge port must differ from upstream ports');
+        throw new Error('The listening port must differ from upstream ports');
       }
     }
     return getAddress();
@@ -248,7 +248,7 @@ function sendStatusPage(res, bridge, gateway, { cachedModelCount, routeCount }) 
 <html lang="zh-CN"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Antigravity Bridge 运行状态 · Magpie</title>
+<title>Antigravity BYOM 运行状态 · Magpie</title>
 <style>
 :root{color-scheme:light dark;font:100%/1.5 system-ui,sans-serif}
 main{max-width:30rem;margin:10vh auto;padding:1rem}
@@ -257,10 +257,10 @@ small{color:light-dark(#087465,#80e2cc);font-weight:600}
 dl{display:grid;grid-template-columns:auto 1fr;gap:.8rem 1rem;font-variant-numeric:tabular-nums}
 dd{margin:0;text-align:right;overflow-wrap:anywhere}
 </style></head><body><main>
-<small>桥接服务运行中</small>
-<h1>Antigravity Bridge</h1>
+<small>本机服务运行中</small>
+<h1>Antigravity BYOM</h1>
 <dl>
-  <dt>桥接地址</dt><dd><code>${bridge}</code></dd>
+  <dt>本机服务地址</dt><dd><code>${bridge}</code></dd>
   <dt>Magpie 网关</dt><dd><code>${gateway}</code></dd>
   <dt>缓存模型数</dt><dd>${cachedModelCount}</dd>
   <dt>模型路由数</dt><dd>${routeCount}</dd>

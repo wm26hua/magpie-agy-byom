@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title data-en="Antigravity Bridge settings">Antigravity Bridge 设置</title>
+  <title data-en="Antigravity BYOM settings">Antigravity BYOM 设置</title>
   <link rel="stylesheet" href="settings.css">
   <script src="_magpie/bridge.js"></script>
   <script src="settings.js" defer></script>
@@ -12,8 +12,8 @@
   <main>
     <header>
       <div>
-        <h2 data-en="Local bridge">本机桥接服务</h2>
-        <p data-en="The bridge runs with Magpie while this plugin is enabled. Connect Antigravity Bridge in Agents, then restart Antigravity.">启用插件后，桥接服务随 Magpie 启动。请在智能体（Agents）中连接 Antigravity Bridge，然后重启 Antigravity。</p>
+        <h2>Antigravity BYOM</h2>
+        <p data-en="Once enabled, the local service starts with Magpie. Connect Antigravity BYOM in Agents, then restart Antigravity.">启用插件后，本机服务随 Magpie 启动。请在智能体（Agents）中连接 Antigravity BYOM，然后重启 Antigravity。</p>
       </div>
       <button id="copyStatus" type="button" data-copy="http://127.0.0.1:3426/" disabled>
         <code>127.0.0.1:3426</code>
@@ -22,9 +22,9 @@
     </header>
     <p id="clipboard" role="status"></p>
     <fieldset id="fields" disabled>
-      <legend data-en="Bridge settings">桥接设置</legend>
+      <legend data-en="Antigravity BYOM settings">Antigravity BYOM 设置</legend>
       <label>
-        <span><b data-en="Magpie gateway port">Magpie 网关端口</b><small data-en="Use a local port from 1024 to 65535. Port 3426 is reserved for the bridge.">请输入 1024 至 65535 之间的本机端口。3426 已为桥接服务保留。</small></span>
+        <span><b data-en="Magpie gateway port">Magpie 网关端口</b><small data-en="Use a local port from 1024 to 65535. Port 3426 is reserved for Antigravity BYOM.">请输入 1024 至 65535 之间的本机端口。端口 3426 由 Antigravity BYOM 使用。</small></span>
         <span class="control"><input id="gatewayPort" type="number" min="1024" max="65535" step="1" required value="3425" inputmode="numeric"></span>
       </label>
       <label>

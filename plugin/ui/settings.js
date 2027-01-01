@@ -42,7 +42,7 @@ async function save() {
     const value = input.valueAsNumber
     if (!valid(input, value)) {
       if (input.id === 'gatewayPort' && value === 3426) {
-        notify('端口 3426 已为桥接服务保留。', 'Port 3426 is reserved for the bridge.', true)
+        notify('端口 3426 由 Antigravity BYOM 使用。请填写 Magpie 网关端口。', 'Port 3426 is reserved for Antigravity BYOM. Enter the Magpie gateway port.', true)
       } else {
         notify(`请输入 ${input.min} 至 ${input.max} 的整数。`, `Enter a whole number from ${input.min} to ${input.max}.`, true)
       }

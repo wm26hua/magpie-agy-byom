@@ -1,8 +1,8 @@
 const modelPath = 'customModelsConfig.customModels'
 
 export const agent = {
-  id: 'antigravity-bridge',
-  name: 'Antigravity Bridge',
+  id: 'antigravity-byom',
+  name: 'Antigravity BYOM',
   config: '~/.gemini/antigravity/settings.json',
   merge: [modelPath],
 }

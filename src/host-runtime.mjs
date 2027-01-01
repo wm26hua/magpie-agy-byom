@@ -41,11 +41,11 @@ export function startHostRuntime({
       try {
         opsModule.cleanupWindowsEnvSync({ homeDir, platform, instanceId, execFileSyncImpl })
       } catch {
-        console.warn('Antigravity Bridge could not restore the Windows environment. Retry rollback.')
+        console.warn('Antigravity BYOM could not restore the Windows environment. Retry rollback.')
       }
     }
     hosts.delete(proc)
-    return bridge.stop().catch(() => console.warn('Antigravity Bridge could not close its listener.'))
+    return bridge.stop().catch(() => console.warn('Antigravity BYOM could not close its listener.'))
   }
 
   async function bind() {
@@ -61,7 +61,7 @@ export function startHostRuntime({
         delay = Math.min(1000, delay * 2)
         return
       }
-      console.warn(`Antigravity Bridge could not listen on ${config.host}:${port}.`)
+      console.warn(`Antigravity BYOM could not listen on ${config.host}:${port}.`)
       return stop()
     }
     // stdin can close while the initial listen call is still pending.
@@ -75,7 +75,7 @@ export function startHostRuntime({
       })
     } catch {
       // Never print profile contents, settings or a filesystem error to Magpie's RPC stream.
-      if (!retired) console.warn('Antigravity Bridge is running, but could not configure the environment.')
+      if (!retired) console.warn('Antigravity BYOM is running, but could not configure the environment.')
     }
   }
 

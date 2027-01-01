@@ -1,7 +1,7 @@
 {
   "name": "magpie-agy-byom",
   "version": "0.1.0",
-  "description": "通过 Magpie 网关为 Google Antigravity 接入更多模型，支持 v1internal 协议并保留原生 Google Gemini 模型。",
+  "description": "Antigravity BYOM 让你在 Google Antigravity 中使用本机 Magpie 网关提供的模型，并保留原生 Gemini 模型。",
   "author": "wm26hua",
   "license": "MIT",
   "repository": {
@@ -24,17 +24,17 @@
     "smoke": "node ./scripts/live-smoke.mjs"
   },
   "magpie": {
-    "name": "Antigravity Bridge",
+    "name": "Antigravity BYOM",
     "summary": {
-      "zh": "在 Google Antigravity 中使用本机 Magpie 网关提供的模型，保留原生 Gemini 模型、子智能体和 /swarm。",
-      "en": "Use models from your local Magpie gateway in Google Antigravity alongside native Gemini models, subagents, and /swarm."
+      "zh": "在 Google Antigravity 的模型选择器中切换 Magpie 网关模型和原生 Gemini 模型，继续使用子智能体和 /swarm。",
+      "en": "Switch between models from your local Magpie gateway and native Gemini models in Google Antigravity. Keep using subagents and /swarm."
     },
     "agent": "./plugin/agent.js",
     "panels": [
       {
         "slot": "settings",
-        "title": "Antigravity Bridge",
-        "titles": { "zh": "Antigravity 桥接" },
+        "title": "Antigravity BYOM",
+        "titles": { "zh": "Antigravity BYOM" },
         "file": "plugin/ui/settings.html"
       }
     ],

@@ -28,7 +28,7 @@ const settings = {
   },
 };
 const settingsText = JSON.stringify(settings, null, 2) + '\n';
-const oldEndpoint = 'http://127.0.0.1:24180'; // A literal for comparisons only. Never contacted.
+const agyByomEndpoint = 'http://127.0.0.1:24180'; // minhdevtry/agy-byom fixture. Never contacted.
 
 test('the root package registers one host, an agent and a sandboxed settings panel', () => {
   const dir = new URL('../', import.meta.url);
@@ -39,7 +39,7 @@ test('the root package registers one host, an agent and a sandboxed settings pan
   assert.ok(existsSync(new URL(bin[name], dir)));
   assert.equal(main, './plugin/host.js');
   assert.equal(magpie.agent, './plugin/agent.js');
-  assert.equal(magpie.name, 'Antigravity Bridge');
+  assert.equal(magpie.name, 'Antigravity BYOM');
   assert.equal(Object.hasOwn(magpie, 'page'), false);
   assert.equal(Object.hasOwn(magpie, 'service'), false);
   assert.equal(magpie.permissions?.length ?? 0, 0);
@@ -49,8 +49,11 @@ test('the root package registers one host, an agent and a sandboxed settings pan
   assert.equal(magpie.panels.length, 1);
   const panel = magpie.panels.find(p => p.slot === 'settings');
   assert.equal(panel.file, 'plugin/ui/settings.html');
-  assert.equal(panel.title, 'Antigravity Bridge');
+  assert.equal(panel.title, magpie.name);
+  assert.equal(panel.titles.zh, magpie.name);
   const html = read(new URL(panel.file, dir));
+  assert.match(html, /<title data-en="Antigravity BYOM settings">Antigravity BYOM 设置<\/title>/);
+  assert.match(html, /<h2>Antigravity BYOM<\/h2>/);
   const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)];
   const sources = scripts.map(([, attributes, code]) => {
     assert.equal(code.trim(), '', 'Magpie disallows inline scripts');
@@ -72,6 +75,15 @@ test('the root package registers one host, an agent and a sandboxed settings pan
   }
 });
 
+test('CLI help identifies the plugin and its command', async () => {
+  const { stdout } = await execute(process.execPath, ['./bin/magpie-agy-byom.mjs', 'help', '--json'], {
+    cwd: new URL('../', import.meta.url),
+  });
+  const { help } = JSON.parse(stdout);
+  assert.match(help, /Antigravity BYOM/);
+  assert.match(help, /magpie-agy-byom <命令> \[选项\]/);
+});
+
 test('settings default to Chinese and follow explicit English locale changes, including live messages', async () => {
   const fields = new Map();
   function getElementById(id) {
@@ -81,9 +93,10 @@ test('settings default to Chinese and follow explicit English locale changes, in
   const save = getElementById('save');
   save.textContent = '保存设置';
   save.dataset.en = 'Save settings';
+  const port = { id: 'gatewayPort', min: '1024', max: '65535', defaultValue: '3425', focus() {} };
   const document = {
     documentElement: {}, getElementById,
-    querySelectorAll: selector => selector === '[data-en]' ? [save] : [],
+    querySelectorAll: selector => selector === '[data-en]' ? [save] : [port],
   };
   let setTheme;
   const magpie = { options: { get: async () => ({}) }, onTheme(cb) { setTheme = cb; } };
@@ -100,12 +113,18 @@ test('settings default to Chinese and follow explicit English locale changes, in
     assert.equal(save.textContent, english ? 'Save settings' : '保存设置');
     assert.equal(notice.textContent, english ? 'Unsaved changes' : '有未保存的更改');
   }
+  port.valueAsNumber = 3426;
+  await save.click();
+  assert.equal(notice.dataset.error, 'true');
+  assert.match(notice.textContent, /端口 3426 由 Antigravity BYOM 使用/);
+  setTheme({ lang: 'en' });
+  assert.match(notice.textContent, /Port 3426 is reserved for Antigravity BYOM/);
 });
 
 test('agent keeps its ownership marker through empty catalogs and refills', () => {
   const modelPath = 'customModelsConfig.customModels';
-  assert.equal(agent.id, 'antigravity-bridge');
-  assert.equal(agent.name, 'Antigravity Bridge');
+  assert.equal(agent.id, 'antigravity-byom');
+  assert.equal(agent.name, 'Antigravity BYOM');
   assert.equal(agent.config, '~/.gemini/antigravity/settings.json');
   assert.deepEqual(agent.merge, [modelPath]);
   const expected = { magpieAgyByomConnected: true, [modelPath]: {} };
@@ -239,7 +258,7 @@ function mockWindows(t, initial = {}) {
 test('Windows journals raw expandable values and absent keys once, then restores them on reload with auto-setup off', async t => {
   const initial = {
     CLOUD_CODE_URL: stringValue('https://%PROFILE%/fixture "x" $(test)', 'REG_EXPAND_SZ'),
-    AICODE_ENDPOINT_URL: stringValue(oldEndpoint),
+    AICODE_ENDPOINT_URL: stringValue(agyByomEndpoint),
   };
   const { options, current, calls, paths, journal } = mockWindows(t, initial);
   await syncShellHookPreference(options);
@@ -258,7 +277,7 @@ test('Windows journals raw expandable values and absent keys once, then restores
   assert.equal(journal().entries.CLOUD_CODE_URL.previousApplied, undefined);
   assert.deepEqual(journal().entries.CLOUD_CODE_URL.baseline, initial.CLOUD_CODE_URL);
   assert.deepEqual(journal().entries.GOOGLE_GEMINI_BASE_URL.baseline, absent);
-  cleanupWindowsEnvSync(options); // An old instance cannot tear down the replacement.
+  cleanupWindowsEnvSync(options); // Only the active instance owns the environment.
   const replacement = stringValue('http://127.0.0.1:4567');
   assert.deepEqual(current, { CLOUD_CODE_URL: replacement, GOOGLE_GEMINI_BASE_URL: replacement });
   await syncShellHookPreference({ ...next, autoConfigureShellHook: false });
@@ -415,7 +434,7 @@ async function sandbox(t) {
 }
 
 // Source only our generated hook, with no interactive shell, startup files or inherited credentials.
-async function resolveEnvironment({ homeDir, paths }, resolving = '1', aiCode = oldEndpoint) {
+async function resolveEnvironment({ homeDir, paths }, resolving = '1', aiCode = agyByomEndpoint) {
   const { stdout } = await execute('sh', ['-c', `
     . "$1"
     printf '%s\\n' "$CLOUD_CODE_URL" "$GOOGLE_GEMINI_BASE_URL" "\${AICODE_ENDPOINT_URL-unset}"
@@ -482,17 +501,17 @@ test('apply reuses a private profile backup and rollback preserves later edits',
   checkBackups();
 });
 
-test('the hook requires app resolution, enabled flag and a healthy bridge, and scopes the AICode override', {
+test('the login hook clears only the agy-byom AICode URL during a healthy, enabled Antigravity startup', {
   skip: process.platform === 'win32' && 'requires a POSIX shell',
 }, async t => {
   const box = await sandbox(t);
   const { options, health, paths } = box;
   await applyBridge(options);
-  const untouched = ['previous-cloud', 'previous-gemini', oldEndpoint];
+  const untouched = ['previous-cloud', 'previous-gemini', agyByomEndpoint];
   const active = [box.bridgeUrl, box.bridgeUrl];
   assert.deepEqual(await resolveEnvironment(box, '0'), untouched);
   assert.deepEqual(await resolveEnvironment(box), [...active, 'unset']);
-  for (const custom of ['https://aicode.googleapis.com', 'http://127.0.0.1:24181']) {
+  for (const custom of ['https://aicode.googleapis.com', 'http://127.0.0.1:24181', `${agyByomEndpoint}/`]) {
     assert.deepEqual(await resolveEnvironment(box, '1', custom), [...active, custom]);
   }
   health.ok = false;
@@ -545,7 +564,7 @@ test('dry runs, unhealthy endpoints and concurrent edits cannot commit a partial
   const preview = await applyBridge({ ...options, dryRun: true, skipHealthCheck: false });
   assert.equal(preview.applied, false);
   assert.equal(preview.profileUpdated, true);
-  await assert.rejects(applyBridge({ ...options, skipHealthCheck: false }), /No healthy bridge/);
+  await assert.rejects(applyBridge({ ...options, skipHealthCheck: false }), /Antigravity BYOM did not pass the health check/);
   assert.equal(read(paths.profilePath), login);
   assert.ok(!existsSync(paths.bridgeDir));
 

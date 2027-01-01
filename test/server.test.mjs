@@ -303,7 +303,9 @@ test('the read-only status page is script-free, uncached and restricted to loopb
   assert.equal(response.headers.get('content-security-policy'), "default-src 'none'; style-src 'unsafe-inline'");
   const html = await response.text();
   assert.match(html, /<html lang="zh-CN">/);
-  assert.match(html, /桥接服务运行中/);
+  assert.match(html, /<title>Antigravity BYOM 运行状态 · Magpie<\/title>/);
+  assert.match(html, /<h1>Antigravity BYOM<\/h1>/);
+  assert.match(html, /本机服务运行中/);
   assert.match(html, /缓存模型数<\/dt><dd>0<\/dd>/);
   assert.match(html, /模型路由数<\/dt><dd>0<\/dd>/);
   assert.ok(html.includes(new URL(base).host));

@@ -27,6 +27,7 @@ async function listen(t, port = 0) {
 
 test('Magpie Discover sees both localized summaries and a single host function', () => {
   const { description, magpie } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.ok(description.includes(magpie.name));
   assert.match(description, /\p{Script=Han}/u);
   assert.match(magpie.summary.zh, /\p{Script=Han}/u);
   assert.doesNotMatch(magpie.summary.en, /\p{Script=Han}/u);
@@ -210,6 +211,7 @@ test('Windows disables automatic setup on request and releases the port even if 
   args.stdin.emit('end');
   assert.equal(bridge.server.listening, false);
   assert.equal(warn.mock.callCount(), 1);
+  assert.match(warn.mock.calls[0].arguments[0], /^Antigravity BYOM /);
   assert.doesNotMatch(warn.mock.calls[0].arguments.join(' '), /private-registry-value/);
 });
 
@@ -235,6 +237,7 @@ test('a shell error is sanitized and leaves the bridge available with safe defau
   const { bridge, stop } = await startHostRuntime({ ...args, options, opsModule });
   t.after(stop);
   assert.equal(warn.mock.callCount(), 1);
+  assert.match(warn.mock.calls[0].arguments[0], /^Antigravity BYOM /);
   assert.doesNotMatch(warn.mock.calls[0].arguments.join(' '), /private-profile-data/);
   assert.equal(bridge.config.magpieUrl, 'http://127.0.0.1:3425');
   assert.equal(bridge.config.requestTimeoutMs, 120000);

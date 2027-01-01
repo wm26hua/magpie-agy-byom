@@ -75,7 +75,7 @@ export function loadConfig(overrides = {}, env = process.env, pluginOptions = {}
   const defaults = DEFAULT_CONFIG;
   const options = parseMagpiePluginOptions(pluginOptions);
   const host = overrides.host ?? env.MAGPIE_AGY_BYOM_HOST ?? defaults.host;
-  if (!isLoopback(host)) throw new Error('Bridge host must be a loopback address');
+  if (!isLoopback(host)) throw new Error('The listening address must be a loopback address');
   const modelPrefix = overrides.modelPrefix ?? defaults.modelPrefix;
   if (typeof modelPrefix !== 'string' || !modelPrefix.trim()) throw new Error('Invalid modelPrefix');
   const port = integer('port', overrides.port ?? env.MAGPIE_AGY_BYOM_PORT ?? defaults.port, 0, 65535);

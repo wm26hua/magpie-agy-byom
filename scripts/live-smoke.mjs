@@ -68,7 +68,7 @@ async function smoke(bridge, options) {
     });
     if (!response.ok) {
       await response.body?.cancel();
-      throw new CheckFailure(`Bridge returned HTTP ${response.status}`);
+      throw new CheckFailure(`Antigravity BYOM returned HTTP ${response.status}`);
     }
     if (!action.startsWith('streamGenerateContent')) return response.json();
     check(response.headers.get('content-type')?.startsWith('text/event-stream'), 'Expected event stream');
@@ -153,7 +153,7 @@ async function main() {
     return;
   }
   const magpieUrl = values['magpie-url'];
-  check(new URL(magpieUrl).port !== '24180', 'The existing BYOM port is excluded from smoke tests.');
+  check(new URL(magpieUrl).port !== '24180', 'Port 24180 is reserved for minhdevtry/agy-byom and excluded from smoke tests.');
   const official = createServer(mockOfficial);
   await new Promise((resolve, reject) => official.once('error', reject).listen(0, host, resolve));
   try {
