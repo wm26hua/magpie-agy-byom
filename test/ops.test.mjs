@@ -38,7 +38,7 @@ test('the root package registers one host, an agent and a sandboxed settings pan
   const { name, main, bin, files, scripts: commands, magpie } = JSON.parse(read(new URL('package.json', dir)));
   assert.equal(name, 'magpie-agy-byom');
   assert.deepEqual(bin, { [name]: `./bin/${name}.mjs` });
-  assert.equal(commands.start, `node ${bin[name]} start`);
+  assert.equal(Object.hasOwn(commands, 'start'), false);
   assert.equal(commands['build:transport'], 'node ./scripts/build-transport.mjs');
   assert.deepEqual(files.filter(file => file.startsWith('native-src/')), ['native-src/go.mod', 'native-src/main.go']);
   assert.ok(files.includes('scripts/build-transport.mjs'));
@@ -53,8 +53,7 @@ test('the root package registers one host, an agent and a sandboxed settings pan
   assert.equal(Object.hasOwn(magpie, 'service'), false);
   assert.equal(magpie.permissions?.length ?? 0, 0);
   assert.deepEqual(magpie.options, {
-    gatewayPort: 3425, catalogCacheTtlMs: 15000,
-    shellMode: 'app', googleTransport: 'auto', thoughtSignatureStore: true,
+    gatewayPort: 3425, shellMode: 'app', googleTransport: 'auto', thoughtSignatureStore: true,
   });
   assert.equal(magpie.panels.length, 1);
   const panel = magpie.panels.find(p => p.slot === 'settings');
@@ -76,7 +75,8 @@ test('the root package registers one host, an agent and a sandboxed settings pan
   assert.match(html, /<select id="googleTransport">/);
   assert.deepEqual([...html.matchAll(/<option value="(\w+)"/g)].map(match => match[1]), ['app', 'all', 'off', 'auto', 'fetch']);
   assert.match(html, /id="thoughtSignatureStore"[^>]*type="checkbox"[^>]*checked/);
-  assert.deepEqual([...html.matchAll(/<input id="(\w+)" type="number"/g)].map(match => match[1]), ['gatewayPort', 'catalogCacheTtlMs']);
+  assert.match(html, /<input id="gatewayPort" type="number"/);
+  assert.deepEqual([...html.matchAll(/<(?:input|select) id="(\w+)"/g)].map(match => match[1]), Object.keys(magpie.options));
   assert.match(html, /data-copy="http:\/\/127\.0\.0\.1:3426\/"/);
   assert.match(html, /<html lang="zh-CN">/);
   assert.match(html, /data-en="Auto-configure Antigravity environment">自动配置 Antigravity 环境</);
@@ -91,24 +91,33 @@ test('the root package registers one host, an agent and a sandboxed settings pan
 
 async function cli(...args) {
   const { stdout } = await execute(process.execPath, ['./bin/magpie-agy-byom.mjs', ...args, '--json'], {
-    cwd: new URL('../', import.meta.url),
+    cwd: new URL('../', import.meta.url), timeout: 10000,
     env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, SHELL: '/bin/bash' },
   });
   return JSON.parse(stdout);
 }
 
-test('CLI help identifies the plugin and its command', async () => {
+test('CLI help lists plugin management commands and rejects standalone startup', async () => {
   const { help } = await cli('help');
   assert.match(help, /^magpie-agy-byom 命令行工具/);
   assert.match(help, /magpie-agy-byom <命令> \[选项\]/);
   assert.match(help, /--shell-mode <app\|all\|off>/);
-  assert.match(help, /--google-transport <auto\|fetch>/);
+  assert.match(help, /本机服务由 Magpie 启动/);
+  assert.deepEqual([...help.matchAll(/^  (\w+)\s+/gm)].map(match => match[1]), ['status', 'doctor', 'apply', 'rollback', 'help']);
+  assert.doesNotMatch(help, /\bstart\b|--official-url|--google-transport/);
+  await assert.rejects(cli('start'), error => {
+    assert.equal(error.code, 1);
+    assert.equal(error.stdout, '');
+    assert.match(JSON.parse(error.stderr).error, /^未知命令。.*magpie-agy-byom help/);
+    return true;
+  });
+  await assert.rejects(cli('doctor', '--official-url', 'http://localhost'), /参数无效/);
   await assert.rejects(cli('doctor', '--google-transport', 'fetch'), /参数无效/);
   await assert.rejects(cli('apply', '--shell-mode', 'invalid', '--dry-run'), /shellMode/);
   await assert.rejects(cli('doctor', '--shell-mode', 'all'), /参数无效/);
 });
 
-test('CLI apply, doctor and status report typed counters and never echo private state or arbitrary server fields', async t => {
+test('CLI apply and rollback manage the environment while doctor and status report only safe fields', async t => {
   const { paths, options, homeDir } = await sandbox(t);
   const base = ['--home', homeDir, '--port', String(options.port)];
   const preview = await cli('apply', ...base, '--shell-mode', 'all', '--dry-run');
@@ -126,6 +135,8 @@ test('CLI apply, doctor and status report typed counters and never echo private 
   const doctor = await cli('doctor', ...base);
   const self = await cli('doctor', ...base, '--magpie-url', `http://localhost:${options.port}`);
   assert.equal(self.magpieReachable, false);
+  assert.equal(self.modelCount, agentState.modelCount);
+  assert.equal(doctor.modelCount, agentState.modelCount);
   assert.equal(doctor.bridgeReachable, true);
   assert.equal(doctor.magpieReachable, true);
   assert.equal(doctor.shellMode, process.platform === 'win32' ? 'off' : 'all');
@@ -152,7 +163,12 @@ test('CLI apply, doctor and status report typed counters and never echo private 
     ok: true, origin: `http://127.0.0.1:${port}`, shellMode: 'all', agentState, googleTransport,
     slotsCount: 2, signaturesCount: 1, catalog: { cachedModelCount: 2, routeCount: 3 },
   });
+  assert.equal((await cli('rollback', '--home', homeDir, '--dry-run')).rolledBack, false);
   if (process.platform !== 'win32') {
+    assert.ok(existsSync(paths.enabledFile));
+    assert.equal((await cli('rollback', '--home', homeDir)).rolledBack, true);
+    assert.ok(!existsSync(paths.enabledFile));
+    await cli('apply', ...base);
     assert.equal((await cli('apply', '--home', homeDir, '--shell-mode', 'off')).rolledBack, true);
     assert.ok(!existsSync(paths.enabledFile));
   }
@@ -167,11 +183,10 @@ async function settingsPanel(options = {}) {
   const save = getElementById('save');
   save.textContent = '保存设置';
   save.dataset.en = 'Save settings';
-  for (const [id, min, max, defaultValue] of [
-    ['gatewayPort', '1024', '65535', '3425'], ['catalogCacheTtlMs', '1000', '300000', '15000'],
-  ]) {
-    fields.set(id, { id, min, max, defaultValue, focus() {}, get valueAsNumber() { return Number(this.value); } });
-  }
+  fields.set('gatewayPort', {
+    min: '1024', max: '65535', defaultValue: '3425', focus() {},
+    get valueAsNumber() { return Number(this.value); },
+  });
   const document = {
     documentElement: {}, getElementById,
     querySelectorAll: selector => selector === '[data-en]' ? [save] : [],
@@ -207,19 +222,22 @@ test('settings validate shell and transport modes, save signatures and preserve 
   assert.equal(getElementById('notice').dataset.error, 'true');
   assert.deepEqual(writes, []);
   mode.value = 'all';
-  const cache = getElementById('catalogCacheTtlMs');
-  cache.value = '999';
-  await save.click();
-  assert.deepEqual(writes, []);
-  cache.value = '1000';
+  const port = getElementById('gatewayPort');
+  for (const invalid of ['1023', '65536', '3426', '3425.5']) {
+    port.value = invalid;
+    await save.click();
+    assert.equal(getElementById('notice').dataset.error, 'true');
+    assert.deepEqual(writes, []);
+  }
+  port.value = '1024';
   await save.click();
   assert.deepEqual(writes, [{
     shellMode: 'all', googleTransport: 'fetch', thoughtSignatureStore: false,
-    gatewayPort: 3425, catalogCacheTtlMs: 1000, unrelated: true,
+    gatewayPort: 1024, unrelated: true,
   }]);
   getElementById('defaults').click();
   assert.equal(transport.value, 'auto');
-  assert.equal(cache.valueAsNumber, 15000);
+  assert.equal(port.valueAsNumber, 3425);
   assert.equal(mode.value, 'app');
   assert.equal(store.checked, true);
   const invalid = await settingsPanel({ shellMode: 'invalid' });
@@ -299,6 +317,21 @@ test('agent keeps literal IDs and normalizes only checked model metadata', () =>
     { id: 'group/team%2Fblue', name: 'Blue', context: 64000, efforts: ['max'] },
     { id: 'named', name: 'Name' }, { id: 'plain', name: 'plain' },
   ] });
+});
+
+test('config resolves a validated plugin gateway port after explicit and environment overrides', () => {
+  for (const gatewayPort of [1024, 4567, 65535]) {
+    assert.equal(loadConfig({}, {}, { gatewayPort }).magpieUrl, `http://127.0.0.1:${gatewayPort}`);
+  }
+  for (const gatewayPort of [1023, 3426, 65536, 3425.5, '4567', null]) {
+    const options = { gatewayPort, magpieUrl: 'http://localhost:9999' };
+    assert.equal(loadConfig({}, {}, options).magpieUrl, 'http://127.0.0.1:3425');
+  }
+  const env = { MAGPIE_URL: 'http://localhost:4500' };
+  const options = { gatewayPort: 4567 };
+  assert.equal(loadConfig({}, env, options).magpieUrl, env.MAGPIE_URL);
+  const magpieUrl = 'http://localhost:4501';
+  assert.equal(loadConfig({ magpieUrl }, env, options).magpieUrl, magpieUrl);
 });
 
 test('config resolves shell mode, bounded drain time, signature policy and private paths', () => {
@@ -566,7 +599,7 @@ test('Windows doctor reports stale managed values without returning their conten
     ...options,
     fetchImpl: async url => url.endsWith('/healthz')
       ? Response.json({ ok: healthy, service: 'magpie-agy-byom' }, { status: healthy ? 200 : 503 })
-      : Response.json({ data: [] }),
+      : new Response(null, { status: 405 }),
   });
   await syncShellHookPreference(options);
   const running = await doctor(true);
@@ -637,14 +670,9 @@ async function sandbox(t) {
     res.writeHead(health.status ?? (health.ok ? 200 : 503), { 'content-type': 'application/json' }).end(JSON.stringify(health));
   });
   const gatewayPort = await serve(t, (req, res) => {
-    res.setHeader('content-type', 'application/json');
-    if (req.url === '/v1/models') {
-      return res.end(JSON.stringify({ data: [
-        { id: 'provider/test', display_name: 'Demo', reasoning_levels: ['high', 'max'] },
-        { id: 'provider/second', display_name: 'Second' },
-      ] }));
-    }
-    res.writeHead(404).end();
+    assert.equal(req.method, 'HEAD');
+    assert.equal(req.url, '/');
+    res.writeHead(405).end();
   });
   const magpieUrl = `http://127.0.0.1:${gatewayPort}`;
   const options = { homeDir, env, platform: 'linux', port, magpieUrl, skipHealthCheck: true };
@@ -667,7 +695,7 @@ async function resolveEnvironment({ homeDir, paths }, resolving = '1', apiKey) {
   return stdout.slice(0, -1).split('\n');
 }
 
-test('doctor shares agent filtering, honors gateway overrides and skips its own port without updating caches', async t => {
+test('doctor counts shared models independently of HEAD reachability, honors overrides and skips its own port', async t => {
   const { paths, options } = await sandbox(t);
   mkdirSync(paths.bridgeDir, { recursive: true });
   const gatewayUrl = 'http://localhost:4288';
@@ -680,29 +708,33 @@ test('doctor shares agent filtering, honors gateway overrides and skips its own 
     { slotId: 'MODEL_PLACEHOLDER_M334', modelKey: '["a",""]', lastSeenAt: 1, retired: false },
   ] });
   writeFileSync(paths.slotsFile, slots);
-  const calls = [];
-  const probe = async (magpieUrl, MAGPIE_URL) => {
-    calls.length = 0;
+  const probe = async ({ magpieUrl, MAGPIE_URL, offline = false } = {}) => {
+    const calls = [];
     const result = await runDoctor({
       ...options, port: 3426, magpieUrl, env: { ...options.env, MAGPIE_URL },
-      async fetchImpl(url) {
+      async fetchImpl(url, { method, redirect }) {
         if (url.endsWith('/healthz')) return Response.json({ ok: true, service: 'magpie-agy-byom' });
-        calls.push(url);
-        return Response.json({ data: [{ id: 'a' }] });
+        calls.push({ url, method, redirect });
+        if (offline) throw new Error('gateway offline');
+        return new Response(null, { status: 405 });
       },
     });
     assert.equal(result.bridgeReachable, true);
     assert.equal(result.agentState.modelCount, 3);
-    assert.equal(result.magpieReachable, calls.length === 1);
+    assert.equal(result.modelCount, 3);
+    assert.equal(result.magpieReachable, !offline && calls.length === 1);
     assert.equal(result.slotsCount, 1);
     assert.equal(read(paths.slotsFile), slots);
     assert.ok(!existsSync(paths.signaturesFile));
-    return [...calls];
+    return calls;
   };
-  assert.deepEqual(await probe(), [`${gatewayUrl}/v1/models`]);
-  assert.deepEqual(await probe(undefined, 'http://127.0.0.1:4500'), ['http://127.0.0.1:4500/v1/models']);
-  assert.deepEqual(await probe('http://localhost:4501', 'http://localhost:4500'), ['http://localhost:4501/v1/models']);
-  assert.deepEqual(await probe('http://[::1]:3426'), []);
+  const head = origin => [{ url: `${origin}/`, method: 'HEAD', redirect: 'manual' }];
+  const MAGPIE_URL = 'http://127.0.0.1:4500';
+  assert.deepEqual(await probe(), head(gatewayUrl));
+  assert.deepEqual(await probe({ offline: true }), head(gatewayUrl));
+  assert.deepEqual(await probe({ MAGPIE_URL }), head(MAGPIE_URL));
+  assert.deepEqual(await probe({ magpieUrl: 'http://localhost:4501', MAGPIE_URL }), head('http://localhost:4501'));
+  assert.deepEqual(await probe({ magpieUrl: 'http://[::1]:3426' }), []);
 });
 
 test('doctor handles corrupt private records without disclosure and never needs Antigravity settings', async t => {
@@ -714,6 +746,7 @@ test('doctor handles corrupt private records without disclosure and never needs 
   for (const file of [paths.agentStateFile, paths.slotsFile, paths.signaturesFile]) writeFileSync(file, malformed);
   const result = await runDoctor(options);
   assert.deepEqual(result.agentState, { exists: true, connected: false, enabled: null, modelCount: 0 });
+  assert.equal(result.modelCount, 0);
   assert.equal(result.slotsCount, null);
   assert.equal(result.signaturesCount, null);
   assert.doesNotMatch(JSON.stringify(result), /private-fixture/);
@@ -780,7 +813,7 @@ test('the app hook sets only CLOUD_CODE_URL during a healthy, enabled Antigravit
   assert.equal(read(paths.settingsPath), settingsText);
 });
 
-test('apply, doctor and POSIX hooks reject impostors and non-200 responses even with a matching body', async t => {
+test('apply, doctor and POSIX hooks require HTTP 200, the bridge service and boolean ok=true', async t => {
   const box = await sandbox(t);
   const { health, options, paths } = box;
   const apply = () => applyBridge({ ...options, skipHealthCheck: false });
@@ -795,6 +828,13 @@ test('apply, doctor and POSIX hooks reject impostors and non-200 responses even 
   await assert.rejects(apply(), /health check/);
   if (process.platform !== 'win32') assert.equal((await resolveEnvironment(box))[0], 'previous-cloud');
   health.status = 200;
+  for (const ok of [false, undefined, 'true']) {
+    health.ok = ok;
+    await assert.rejects(apply(), /health check/);
+    assert.equal((await runDoctor(options)).bridgeReachable, false);
+    if (process.platform !== 'win32') assert.equal((await resolveEnvironment(box))[0], 'previous-cloud');
+  }
+  health.ok = true;
   await apply();
   assert.equal((await runDoctor(options)).bridgeReachable, true);
 });
@@ -897,7 +937,7 @@ test('doctor detects an agent connection even with no models and rollback verifi
   const before = await runDoctor(options);
   assert.equal(before.bridgeReachable, true);
   assert.equal(before.magpieReachable, true);
-  assert.equal(before.modelCount, 2);
+  assert.equal(before.modelCount, 0);
   assert.equal(before.enabled, false);
   assert.equal(before.profileHook, false);
   assert.ok(!existsSync(paths.bridgeDir));
@@ -913,6 +953,7 @@ test('doctor detects an agent connection even with no models and rollback verifi
   await applyBridge(options);
   const after = await runDoctor(options);
   assert.deepEqual(after.agentState, { exists: true, connected: true, enabled: true, modelCount: 0 });
+  assert.equal(after.modelCount, 0);
   assert.equal(after.enabled, true);
   assert.equal(after.profileHook, true);
   assert.equal((await rollbackBridge({ ...options, dryRun: true })).rolledBack, false);

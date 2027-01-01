@@ -45,8 +45,8 @@ function fail(res, code, message, status) {
   sendJson(res, code, formatGoogleError(code, message, status));
 }
 
-function responseHeaders({ headers, transport }) {
-  return filterUpstreamResponseHeaders(headers, { preserveEncoding: transport === 'go' });
+function responseHeaders({ headers, transport }, { stripValidators = false } = {}) {
+  return filterUpstreamResponseHeaders(headers, { preserveEncoding: transport === 'go' && !stripValidators, stripValidators });
 }
 
 async function relay(upstream, res, signal) {
@@ -106,10 +106,9 @@ export function createBridgeServer(options = {}) {
   async function sendPicker(response, res, catalog) {
     // Keep the upstream bytes until we know we can actually change the picker.
     // Only the Go transport delivers raw compressed bytes. Fetch has decoded them.
-    const headers = responseHeaders(response);
     const bytes = await readBuffer(Readable.fromWeb(response.body));
-    const original = () => res.writeHead(response.status, headers).end(bytes);
-    const encoding = headers['content-encoding']?.toLowerCase() ?? 'identity';
+    const original = () => res.writeHead(response.status, responseHeaders(response)).end(bytes);
+    const encoding = response.transport === 'go' ? response.headers.get('content-encoding')?.toLowerCase() ?? 'identity' : 'identity';
     if (draining || !['identity', 'gzip', 'deflate'].includes(encoding)) return original();
     let doc;
     try {
@@ -122,8 +121,7 @@ export function createBridgeServer(options = {}) {
     // A draining host can no longer publish new slots. Preserve unmodified
     // envelopes, including Google errors, byte for byte.
     if (draining || Object.keys(merged?.models ?? {}).length === Object.keys(doc?.models ?? {}).length) return original();
-    delete headers['content-encoding'];
-    return sendJson(res, response.status, merged, headers);
+    return sendJson(res, response.status, merged, responseHeaders(response, { stripValidators: true }));
   }
 
   async function handle(req, res, { signal, catalog, signatures, googleTransport }) {
@@ -172,15 +170,14 @@ export function createBridgeServer(options = {}) {
       json.model, json.request?.model, json.request?.generateContentRequest?.model, json.generateContentRequest?.model,
     ].filter(id => id != null);
     const [identifier, ...nested] = identifiers;
-    const route = await catalog.ensureAndResolve(identifier);
+    const route = catalog.resolveModel(identifier);
     const unavailable = () => fail(res, 400, 'Unknown or unavailable Magpie model', 'INVALID_ARGUMENT');
     if (!route) {
       if (identifiers.some(id => catalog.ownsIdentifier(id))) return unavailable();
       return official();
     }
 
-    // Recheck after the asynchronous lookup. The agent can change the allowlist
-    // and its gateway together, even while a standalone discovery is running.
+    // A change to the agent state can update the allowlist and gateway together.
     const gateway = catalog.agentGatewayUrl ?? config.magpieUrl;
     const port = loopbackPort(gateway);
     const matches = id => {
@@ -200,14 +197,20 @@ export function createBridgeServer(options = {}) {
     if (config.thoughtSignatureStore) body = signatures.restoreInboundPayload(body, scope);
     const target = buildMagpieGeneratePath(route.magpieModelId, route.effort, action);
     // Rebuild the query so a Google key or access token cannot reach the gateway.
-    const alt = url.searchParams.get('alt') === 'sse' ? '?alt=sse' : '';
+    const streaming = action === 'streamGenerateContent';
+    const alt = streaming ? '?alt=sse' : '';
     const response = await fetchImpl(gateway + target + alt, {
       method, headers: buildMagpieHeaders(req.headers), body: JSON.stringify(body), signal, redirect: 'manual',
     });
-    if (!response.ok || !response.body || action === 'countTokens') return relay(response, res, signal);
+    if (!response.ok || action === 'countTokens') return relay(response, res, signal);
+    if (streaming && (!response.body || !/^text\/event-stream\s*(?:;|$)/i.test(response.headers.get('content-type')))) {
+      await response.body?.cancel();
+      return fail(res, 502, 'Upstream request failed', 'UNAVAILABLE');
+    }
+    if (!response.body) return relay(response, res, signal);
     const rewritePayload = payload => signatures.rewriteOutboundPayload(payload, scope);
-    const headers = responseHeaders(response);
-    if (action === 'streamGenerateContent') {
+    const headers = responseHeaders(response, { stripValidators: true });
+    if (streaming) {
       res.writeHead(response.status, {
         ...headers,
         'content-type': 'text/event-stream; charset=utf-8',
@@ -274,9 +277,8 @@ export function createBridgeServer(options = {}) {
       if (pending?.operation === stop) return getAddress(); // Skip setup on early shutdown.
       // The previous host can change both caches until it releases the port.
       catalog = createCatalogManager({
-        magpieUrl: config.magpieUrl, modelPrefix: config.modelPrefix, cacheTtlMs: config.catalogCacheTtlMs, fetchImpl,
+        magpieUrl: config.magpieUrl, modelPrefix: config.modelPrefix,
         agentStateFile: config.agentStateFile, slotsFile: config.slotsFile,
-        allowGatewayFallback: options.allowGatewayFallback ?? true,
       });
       signatures = createSignatureStore({ filePath: config.signaturesFile, enabled: config.thoughtSignatureStore });
       googleTransport = createGoogleTransport({
@@ -310,8 +312,8 @@ export function createBridgeServer(options = {}) {
 // Only loopback authorities, fixed labels and counters enter this document.
 function sendStatusPage(res, bridge, { agentState, shellMode, catalog, slotsCount, signaturesCount, googleTransport }) {
   const transports = { go: 'Go 转发器', fetch: 'JavaScript fetch', 'fetch-fallback': 'JavaScript fetch（回退）' };
-  const modes = { agent: '已连接', disabled: '已停用', invalid: '配置无效', disconnected: '未连接', gateway: '独立网关模式' };
-  const gateway = new URL(agentState.gatewayUrl).host;
+  const modes = { agent: '已连接', disabled: '已停用', invalid: '配置无效', disconnected: '未连接' };
+  const gateway = agentState.gatewayUrl ? new URL(agentState.gatewayUrl).host : '—';
   res.writeHead(200, {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',

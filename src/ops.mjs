@@ -9,7 +9,7 @@ import {
   DEFAULT_CONFIG, getStatePaths, isLoopback, isShellMode, loadConfig, loopbackPort, resolveShellMode, scopedPowerShellEnv,
 } from './config.mjs'
 import { getTransportBinaryStatus } from './google-transport.mjs'
-import { createCatalogManager, fetchMagpieModels } from './catalog.mjs'
+import { createCatalogManager } from './catalog.mjs'
 import { readPrivateJson } from './signatures.mjs'
 
 const OPEN = '# >>> magpie-agy-byom >>>'
@@ -79,7 +79,7 @@ function environmentScript(origin, shellMode) {
 if ${gate}[ -f "$HOME/.config/magpie-agy-byom/enabled" ] && (
   body=$(command curl -q -fsS --max-time 0.5 --noproxy '*' -w ' HTTP %{http_code}' '${origin}/healthz' 2>/dev/null) || exit 1
   case "$body" in
-    *'"magpie-agy-byom"'*' HTTP 200') true ;;
+    *'"ok":true'*'"service":"magpie-agy-byom"'*' HTTP 200'|*'"service":"magpie-agy-byom"'*'"ok":true'*' HTTP 200') true ;;
     *) false ;;
   esac
 ); then
@@ -539,7 +539,7 @@ function countRecords(file, key) {
 function readStatus(paths, env, platform) {
   // Use the same filtered allowlist as the server. Omit slotsFile so this
   // short-lived catalog never writes or retires a running server's slots.
-  const catalog = createCatalogManager({ agentStateFile: paths.agentStateFile, allowGatewayFallback: false })
+  const catalog = createCatalogManager({ agentStateFile: paths.agentStateFile })
   const { exists, connected, enabled, modelCount, gatewayUrl } = catalog.getAgentStatus()
   let shellMode = null
   try {
@@ -557,6 +557,15 @@ function readStatus(paths, env, platform) {
   return { status, gatewayUrl }
 }
 
+// Any HTTP response proves reachability, even if the gateway does not serve its root.
+async function gatewayReachable(url, fetchImpl) {
+  try {
+    const response = await fetchImpl(`${url}/`, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(500) })
+    await response.body?.cancel()
+    return true
+  } catch { return false }
+}
+
 export async function runDoctor({
   homeDir = os.homedir(), env = process.env, port, host, magpieUrl, fetchImpl = fetch,
   platform = process.platform, execFileImpl,
@@ -565,8 +574,8 @@ export async function runDoctor({
   const { status, gatewayUrl } = readStatus(paths, env, platform)
   const config = loadConfig({ host, port, magpieUrl: magpieUrl ?? env.MAGPIE_URL ?? gatewayUrl }, env)
   const samePort = loopbackPort(config.magpieUrl) === config.port
-  const [models, bridgeReachable] = await Promise.all([
-    samePort ? null : fetchMagpieModels(config.magpieUrl, { fetchImpl }).catch(() => null),
+  const [magpieReachable, bridgeReachable] = await Promise.all([
+    !samePort && gatewayReachable(config.magpieUrl, fetchImpl),
     healthy(bridgeOrigin(config), fetchImpl),
   ])
   const windows = platform === 'win32'
@@ -588,7 +597,7 @@ export async function runDoctor({
   return {
     platform, windowsEnvApplied, windowsEnvStale,
     nodeVersion: process.versions.node, nodeSupported: Number(process.versions.node.split('.')[0]) >= 22,
-    magpieReachable: models !== null, modelCount: models?.length ?? 0, bridgeReachable,
+    magpieReachable, modelCount: status.agentState.modelCount, bridgeReachable,
     profileHook, enabled: windows ? windowsEnvApplied : present(paths.enabledFile),
     ...status,
   }

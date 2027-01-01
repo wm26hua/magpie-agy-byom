@@ -28,10 +28,6 @@
         <span class="control"><input id="gatewayPort" type="number" min="1024" max="65535" step="1" required value="3425" inputmode="numeric"></span>
       </label>
       <label>
-        <span><b data-en="Model catalog cache">模型列表缓存时间</b><small data-en="Cache gateway discovery for 1 second to 5 minutes in standalone mode only. Agent model changes take effect on the next request.">仅在独立运行时缓存网关模型列表，可设为 1 秒至 5 分钟。智能体勾选的模型有变化时，下次请求立即生效。</small></span>
-        <span class="control"><input id="catalogCacheTtlMs" type="number" min="1000" max="300000" step="1" required value="15000" inputmode="numeric">ms</span>
-      </label>
-      <label>
         <span>
           <b data-en="Auto-configure Antigravity environment">自动配置 Antigravity 环境</b>
           <small data-en="On Linux and macOS, choose where to set CLOUD_CODE_URL. Open a new terminal for agy. On Windows, both modes set it for the current user. Turning this off restores managed settings on reload.">Linux 和 macOS 可选择在哪些环境中设置 CLOUD_CODE_URL。使用 agy 时请新开终端。Windows 上两种启用模式均设置当前用户变量。关闭后，插件会在重新加载时撤销配置。</small>

@@ -1,8 +1,13 @@
 #!/usr/bin/env node
+import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
-import { DEFAULT_CONFIG } from '../src/config.mjs';
+import { connect, normalizeGatewayUrl } from '../plugin/agent.js';
+import { DEFAULT_CONFIG, getStatePaths } from '../src/config.mjs';
 import { createBridgeServer, listenLoopback } from '../src/server.mjs';
+import { savePrivateJson } from '../src/signatures.mjs';
 
 const usage = 'node ./scripts/live-smoke.mjs [--magpie-url http://127.0.0.1:3425] [--model <id>] [--skip-live-gen]';
 const host = '127.0.0.1';
@@ -44,7 +49,7 @@ function readStream(text) {
   });
 }
 
-async function smoke(bridge, options) {
+async function smoke(bridge, { model, skip, fixture, expectedGateway }) {
   let failed = false;
   console.log('RESULT  SCENARIO                   DETAILS');
   async function scenario(title, run, skip = false) {
@@ -70,7 +75,7 @@ async function smoke(bridge, options) {
       await response.body?.cancel();
       throw new CheckFailure(`magpie-agy-byom returned HTTP ${response.status}`);
     }
-    if (!action.startsWith('streamGenerateContent')) return response.json();
+    if (action !== 'streamGenerateContent') return response.json();
     check(response.headers.get('content-type')?.startsWith('text/event-stream'), 'Expected event stream');
     return readStream(await response.text());
   }
@@ -89,7 +94,7 @@ async function smoke(bridge, options) {
   });
 
   let route;
-  await scenario('Live model discovery', async () => {
+  await scenario('Agent model catalog', async () => {
     const picker = await post('fetchAvailableModels', {});
     check(picker.defaultAgentModelId === nativeId, 'Native default changed');
     for (const [id, row] of Object.entries(native.models)) {
@@ -102,21 +107,28 @@ async function smoke(bridge, options) {
     check(nativeReply.response?.modelVersion === 'official-smoke', 'Unexpected native generation response');
     const routes = Object.keys(picker.models).filter(id => !Object.hasOwn(native.models, id))
       .map(id => bridge.catalog.resolveModel(id)).filter(Boolean);
-    check(routes.length, 'No Magpie models merged. Check the local gateway');
-    route = options.model
-      ? bridge.catalog.resolveModel(options.model)
-      : routes.find(r => r.effort === 'high') ?? routes[0];
-    check(route && Object.hasOwn(picker.models, route.catalogKey), 'Requested model missing from picker');
-    return `2 native rows and ${routes.length} Magpie variants`;
+    check(routes.length, 'No shared models. Connect the plugin agent in Magpie and select models');
+    if (expectedGateway) {
+      check(bridge.catalog.getAgentStatus().gatewayUrl === expectedGateway, 'Requested gateway differs from the connected agent');
+    }
+    const selected = model ? bridge.catalog.resolveModel(model) : routes.find(r => r.effort) ?? routes[0];
+    check(selected && Object.hasOwn(picker.models, selected.catalogKey), 'Requested model missing from picker');
+    route = selected;
+    if (fixture) {
+      const row = picker.models[route.catalogKey];
+      check(route.effort === 'low' && row.supportsPdf && row.supportsVideo && row.maxTokens === 12000 && row.maxOutputTokens === 9000,
+        'Agent model capabilities changed');
+      return `2 native rows and ${routes.length} simulated Magpie variants`;
+    }
+    return `2 native rows and ${routes.length} shared Magpie variants`;
   });
 
   function generate(request, streaming = false) {
     check(route, 'No usable Magpie model');
-    const action = streaming ? 'streamGenerateContent?alt=sse' : 'generateContent';
+    const action = streaming ? 'streamGenerateContent' : 'generateContent';
     return post(action, { model: route.catalogKey, request });
   }
 
-  const skip = options['skip-live-gen'];
   await scenario('Live generation', async () => {
     const { response } = await generate({
       contents: contents('Reply with exactly PONG.'), generationConfig: { maxOutputTokens: 64 },
@@ -155,31 +167,45 @@ async function smoke(bridge, options) {
 
 async function main() {
   const { values } = parseArgs({ options: {
-    'magpie-url': { type: 'string', default: DEFAULT_CONFIG.magpieUrl },
+    'magpie-url': { type: 'string' },
     model: { type: 'string' }, 'skip-live-gen': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   } });
   if (values.help) {
-    console.log(usage + '\nBy default this sends three live generation requests that may consume quota.');
+    console.log(usage + '\nBy default this sends three live generation requests to a shared model and may consume quota.' +
+      '\n--skip-live-gen uses a temporary agent fixture unless --model selects a shared model.' +
+      '\n--magpie-url must match the connected agent’s gateway if one is set.');
     return;
   }
-  const magpieUrl = values['magpie-url'];
+  const { model, 'skip-live-gen': skip, 'magpie-url': gateway } = values;
+  check(model === undefined || model.trim(), 'Expected a nonempty model ID');
+  const fixture = skip && !model;
+  const magpieUrl = normalizeGatewayUrl(gateway ?? DEFAULT_CONFIG.magpieUrl);
   const official = createServer(mockOfficial);
   await listenLoopback(official, 0, host);
+  let homeDir;
   try {
     const officialUrl = `http://${host}:${official.address().port}`;
-    // Exercise only the requested gateway. Never load or modify the installed plugin's state.
+    if (fixture) {
+      homeDir = await mkdtemp(join(tmpdir(), 'magpie-agy-smoke-'));
+      const state = connect({ gateway: { url: magpieUrl }, models: [{
+        id: 'provider/demo', context_length: 12000, outputTokenLimit: 9000,
+        supportsPdf: true, supportsVideo: true, efforts: ['high', 'low'], default_reasoning_effort: 'low',
+      }] });
+      check(savePrivateJson(getStatePaths(homeDir).agentStateFile, state), 'Could not create temporary agent state');
+    }
     const bridge = createBridgeServer({
-      host, port: 0, magpieUrl, officialUrl, allowGatewayFallback: true, googleTransport: 'fetch', autoDownload: false,
-      agentStateFile: null, slotsFile: null, signaturesFile: null,
+      host, port: 0, homeDir, magpieUrl, officialUrl, googleTransport: 'fetch', autoDownload: false,
+      slotsFile: null, signaturesFile: null,
     });
     await bridge.start();
     try {
-      await smoke(bridge, values);
+      await smoke(bridge, { model, skip, fixture, expectedGateway: gateway && bridge.config.magpieUrl });
     } finally {
       await bridge.stop();
     }
   } finally {
     await new Promise(resolve => official.close(resolve));
+    if (homeDir) await rm(homeDir, { recursive: true, force: true });
   }
 }
 

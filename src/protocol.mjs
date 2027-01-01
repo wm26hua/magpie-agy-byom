@@ -32,11 +32,14 @@ export function buildOfficialHeaders(incomingHeaders = {}) {
   return Object.fromEntries(filteredHeaders(incomingHeaders));
 }
 
-export function filterUpstreamResponseHeaders(incomingHeaders = {}, { preserveEncoding = false } = {}) {
+export function filterUpstreamResponseHeaders(incomingHeaders = {}, { preserveEncoding = false, stripValidators = false } = {}) {
   const headers = filteredHeaders(incomingHeaders);
   headers.delete('accept-encoding');
   // Only a raw relay still carries the encoded bytes. Fetch decodes them for us.
   if (!preserveEncoding) headers.delete('content-encoding');
+  if (stripValidators) {
+    for (const name of ['etag', 'content-md5', 'content-digest']) headers.delete(name);
+  }
   const result = Object.fromEntries(headers);
   const cookies = headers.getSetCookie();
   if (cookies.length) result['set-cookie'] = cookies;
@@ -105,7 +108,7 @@ export function unwrapV1InternalRequest(envelope, { effort } = {}) {
   if ((level && level !== 'none') || thinking?.thinkingBudget) {
     body.generationConfig ??= {};
     const config = body.generationConfig.thinkingConfig ??= {};
-    config.includeThoughts = true;
+    config.includeThoughts ??= true;
     if (level) config.thinkingLevel = level;
   }
   return body;

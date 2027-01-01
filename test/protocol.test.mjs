@@ -5,18 +5,18 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { createCatalogManager, fetchMagpieModels, ModelCatalog } from '../src/catalog.mjs';
-import { createSignatureStore, SIGNATURE_STANDIN } from '../src/signatures.mjs';
-import { loadConfig, loadMagpiePluginOptions } from '../src/config.mjs';
+import { connect } from '../plugin/agent.js';
+import { createCatalogManager, ModelCatalog } from '../src/catalog.mjs';
+import { createSignatureStore, savePrivateJson, SIGNATURE_STANDIN } from '../src/signatures.mjs';
+import { loadConfig, parseMagpiePluginOptions } from '../src/config.mjs';
 import {
   buildMagpieGeneratePath, buildMagpieHeaders, buildOfficialHeaders, filterUpstreamResponseHeaders,
   pipeGeminiSseAsV1Internal, unwrapV1InternalRequest, wrapV1InternalResponse,
 } from '../src/protocol.mjs';
 
 const id = 'provider-1/auto/demo-2.0-chat';
-const magpieUrl = 'http://127.0.0.1:3425'; // All catalog requests use a stubbed fetch.
+const magpieUrl = 'http://127.0.0.1:3425';
 const model = {
   id, display_name: 'Demo', context_window: 128000, max_output_tokens: 32000,
   modalities: { input: ['text', 'image'] },
@@ -32,8 +32,13 @@ function stateFiles(t) {
   };
 }
 
-function catalogWith(fetchImpl) {
-  return new ModelCatalog({ magpieUrl, fetchImpl });
+function selectModels(agentStateFile, models) {
+  assert.ok(savePrivateJson(agentStateFile, connect({ models })));
+}
+
+function catalogWith(t, models, { agentStateFile = stateFiles(t).agentStateFile, ...options } = {}) {
+  selectModels(agentStateFile, models);
+  return new ModelCatalog({ magpieUrl, agentStateFile, ...options });
 }
 
 test('config permits ephemeral loopback ports and limits credential-bearing official destinations', () => {
@@ -51,76 +56,35 @@ test('config permits ephemeral loopback ports and limits credential-bearing offi
   ]) assert.throws(() => loadConfig(invalid, {}));
 });
 
-test('plugin options are allowlisted and explicit configuration takes precedence', async () => {
-  const calls = [];
-  const plugin = await loadMagpiePluginOptions({
-    execFileImpl(file, args, options, callback) {
-      calls.push({ file, args, shell: options.shell });
-      callback(null, JSON.stringify({
-        gatewayPort: 4567, catalogCacheTtlMs: 300000, shellMode: 'off',
-        host: '0.0.0.0', port: 8888, officialUrl: 'https://example.test', ignored: 'fixture',
-      }));
-    },
-  });
-  assert.equal(calls[0].file, 'magpie');
-  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0].args, ['plugin', 'options', manifest.name]);
-  assert.ok(!calls[0].shell);
-  assert.deepEqual(plugin, {
-    magpieUrl: 'http://127.0.0.1:4567', catalogCacheTtlMs: 300000, shellMode: 'off',
-  });
+test('plugin options are allowlisted and explicit configuration takes precedence', () => {
+  const plugin = {
+    gatewayPort: 4567, shellMode: 'off', magpieUrl: 'http://127.0.0.1:5678',
+    host: '0.0.0.0', port: 8888, officialUrl: 'https://example.test', ignored: 'fixture',
+  };
+  assert.deepEqual(parseMagpiePluginOptions(plugin), { magpieUrl: 'http://127.0.0.1:4567', shellMode: 'off' });
   const applied = loadConfig({}, {}, plugin);
-  assert.equal(applied.magpieUrl, plugin.magpieUrl);
-  assert.equal(applied.catalogCacheTtlMs, plugin.catalogCacheTtlMs);
+  assert.equal(applied.magpieUrl, 'http://127.0.0.1:4567');
   assert.equal(applied.shellMode, 'off');
+  assert.equal(loadConfig({}, {}, { magpieUrl: plugin.magpieUrl }).magpieUrl, magpieUrl);
   assert.equal(loadConfig({}, {}).shellMode, 'app');
   const env = { MAGPIE_URL: 'http://127.0.0.1:4568' };
   assert.equal(loadConfig({}, env, plugin).magpieUrl, env.MAGPIE_URL);
-  const explicit = loadConfig({ magpieUrl, catalogCacheTtlMs: 1234, shellMode: 'all' }, env, plugin);
+  const explicit = loadConfig({ magpieUrl, shellMode: 'all' }, env, plugin);
   assert.equal(explicit.shellMode, 'all');
   assert.equal(explicit.magpieUrl, magpieUrl);
-  assert.equal(explicit.catalogCacheTtlMs, 1234);
-
-  const root = fileURLToPath(new URL('..', import.meta.url)).slice(0, -1);
-  const names = [];
-  const local = await loadMagpiePluginOptions({
-    execFileImpl(_file, args, _options, callback) {
-      names.push(args.at(-1));
-      callback(null, args.at(-1) === root ? '{"shellMode":"off"}' : '{}');
-    },
-  });
-  assert.deepEqual(names, [manifest.name, root]);
-  assert.deepEqual(local, { shellMode: 'off' });
 });
 
-test('plugin option bounds are inclusive and invalid fields are ignored independently', async () => {
-  const load = values => loadMagpiePluginOptions({
-    execFileImpl: (_file, _args, _options, callback) => callback(null, JSON.stringify(values)),
-  });
-  assert.deepEqual(await load({ gatewayPort: 1024, catalogCacheTtlMs: 1000 }), {
-    magpieUrl: 'http://127.0.0.1:1024', catalogCacheTtlMs: 1000,
-  });
-  assert.deepEqual(await load({ gatewayPort: 65535, catalogCacheTtlMs: 999 }), {
-    magpieUrl: 'http://127.0.0.1:65535',
-  });
-  for (const values of [
-    { gatewayPort: 1023, catalogCacheTtlMs: 300001 },
-    { gatewayPort: 65536, catalogCacheTtlMs: 999 },
-    { gatewayPort: 3425.1, catalogCacheTtlMs: null },
-    { gatewayPort: 3426, shellMode: 'invalid' },
-    { shellMode: false },
-  ]) assert.deepEqual(await load(values), {});
-});
-
-test('missing Magpie CLI and malformed or unset options fall back to defaults', async () => {
-  const missing = Object.assign(new Error('not installed'), { code: 'ENOENT' });
-  for (const [error, stdout] of [[missing, ''], [null, ''], [null, 'not JSON'], [null, 'null']]) {
-    const plugin = await loadMagpiePluginOptions({
-      execFileImpl: (_file, _args, _options, callback) => callback(error, stdout),
+test('plugin option bounds are inclusive and invalid fields are ignored independently', () => {
+  for (const gatewayPort of [1024, 65535]) {
+    assert.deepEqual(parseMagpiePluginOptions({ gatewayPort, shellMode: 'invalid' }), {
+      magpieUrl: `http://127.0.0.1:${gatewayPort}`,
     });
-    assert.deepEqual(plugin, {});
-    assert.deepEqual(loadConfig({}, {}, plugin), loadConfig({}, {}));
+  }
+  for (const gatewayPort of [1023, 65536, 3425.1, 3426, '4567']) {
+    assert.deepEqual(parseMagpiePluginOptions({ gatewayPort, shellMode: 'off' }), { shellMode: 'off' });
+  }
+  for (const raw of [null, undefined, [], 'not JSON', { shellMode: false }]) {
+    assert.deepEqual(parseMagpiePluginOptions(raw), {});
   }
 });
 
@@ -294,6 +258,19 @@ test('model turns split at each tool response run without moving thoughts, signa
   }
 });
 
+test('explicit includeThoughts false survives a selected effort, level or thinking budget', () => {
+  for (const [options, expected] of [
+    [{}, { thinkingLevel: 'high' }],
+    [{ thinkingLevel: 'LOW' }, { thinkingLevel: 'LOW' }],
+    [{ thinkingBudget: 512 }, { thinkingBudget: 512 }],
+  ]) {
+    const thinkingConfig = { includeThoughts: false, ...options };
+    const request = { generationConfig: { thinkingConfig } };
+    const result = unwrapV1InternalRequest({ request }, { effort: 'high' });
+    assert.deepEqual(result.generationConfig.thinkingConfig, { includeThoughts: false, ...expected });
+  }
+});
+
 test('raw Gemini config is preserved and Gemini JSON is wrapped once', () => {
   const raw = { contents: [], generationConfig: { thinkingConfig: { thinkingLevel: 'LOW', includeThoughts: true } } };
   assert.deepEqual(unwrapV1InternalRequest(raw, { effort: 'max' }), raw);
@@ -301,8 +278,8 @@ test('raw Gemini config is preserved and Gemini JSON is wrapped once', () => {
   assert.deepEqual(wrapV1InternalResponse(response), { response });
 });
 
-test('catalog preserves native entries and order, skips occupied slots and resolves every Magpie alias', async () => {
-  const catalog = catalogWith(async () => Response.json({ data: [model] }));
+test('catalog preserves native entries and order, skips occupied slots and resolves every Magpie alias', async t => {
+  const catalog = catalogWith(t, [model]);
   const native = {
     models: {
       'gemini-pro': { model: 'MODEL_PLACEHOLDER_M334', quotaInfo: { remainingFraction: 0.15, resetTime: 'later' } },
@@ -362,8 +339,8 @@ test('catalog preserves native entries and order, skips occupied slots and resol
   for (const alias of ['gemini-pro', 'MODEL_PLACEHOLDER_M334', 'unknown']) assert.equal(catalog.resolveModel(alias), null);
 });
 
-test('native model URLs take precedence over every equivalent raw Magpie ID', async () => {
-  const catalog = catalogWith(async () => Response.json({ data: [{ id: 'native-x' }, { id: 'other' }] }));
+test('native model URLs take precedence over every equivalent raw Magpie ID', async t => {
+  const catalog = catalogWith(t, [{ id: 'native-x' }, { id: 'other' }]);
   const official = { models: { native: { model: 'FOO', modelUrl: 'provider://models/native-x' } } };
   const picker = await catalog.mergeAvailableModels(official);
   assert.deepEqual(picker.models.native, official.models.native);
@@ -380,11 +357,11 @@ test('native model URLs take precedence over every equivalent raw Magpie ID', as
   assert.equal(catalog.resolveModel('other').magpieModelId, 'other');
 });
 
-test('literal IDs outrank effort aliases, and picker keys resolve even for native collisions', async () => {
+test('literal IDs outrank effort aliases, and picker keys resolve even for native collisions', async t => {
   const ids = ['demo/chat', 'demo/chat:high', 'demo/chat@high', 'models/abc', 'abc', 'native'];
   const rows = ids.map(id => ({ id, efforts: id === 'demo/chat' ? ['low', 'high'] : [] }));
   for (const data of [rows, [...rows].reverse()]) {
-    const catalog = catalogWith(async () => Response.json({ data }));
+    const catalog = catalogWith(t, data);
     const { models } = await catalog.mergeAvailableModels({ models: { native: { model: 'GOOGLE' } } });
     for (const { id } of data) {
       const route = catalog.resolveModel(id === 'native' ? 'magpie/native' : id);
@@ -399,13 +376,13 @@ test('literal IDs outrank effort aliases, and picker keys resolve even for nativ
     assert.equal(catalog.resolveModel('demo/chat:low'), catalog.resolveModel('demo/chat@low'));
     assert.equal(catalog.resolveModel('native'), null);
   }
-  const onlyColon = catalogWith(async () => Response.json({ data: [{ id: 'demo/chat:high' }] }));
+  const onlyColon = catalogWith(t, [{ id: 'demo/chat:high' }]);
   assert.equal(await onlyColon.ensureAndResolve('demo/chat@high'), null);
 });
 
-test('IDs resembling enum slots or picker keys cannot hijack other model routes', async () => {
+test('IDs resembling enum slots or picker keys cannot hijack other model routes', async t => {
   const ids = ['model-a', 'magpie/model-a', 'MODEL_PLACEHOLDER_M334'];
-  const catalog = catalogWith(async () => Response.json({ data: ids.map(id => ({ id })) }));
+  const catalog = catalogWith(t, ids.map(id => ({ id })));
   const { models } = await catalog.mergeAvailableModels({ models: {} });
   assert.equal(Object.keys(models).length, ids.length);
   for (const id of ids) {
@@ -420,10 +397,10 @@ test('IDs resembling enum slots or picker keys cannot hijack other model routes'
   }
 });
 
-test('catalog skips the gap between enum ranges when M334–399 are occupied', async () => {
+test('catalog skips the gap between enum ranges when M334–399 are occupied', async t => {
   const models = Object.fromEntries(Array.from({ length: 66 }, (_, i) => [`native-${i}`, { model: `MODEL_PLACEHOLDER_M${334 + i}` }]));
   models.other = { model: 'MODEL_PLACEHOLDER_M738' };
-  const catalog = catalogWith(async () => Response.json({ data: [{ ...model, reasoning_levels: ['high'] }] }));
+  const catalog = catalogWith(t, [{ ...model, reasoning_levels: ['high'] }]);
   const result = await catalog.mergeAvailableModels({ models });
   const slot = result.models[`magpie/${id}-high`].model;
   assert.match(slot, /^MODEL_PLACEHOLDER_M\d+$/);
@@ -431,42 +408,40 @@ test('catalog skips the gap between enum ranges when M334–399 are occupied', a
   assert.ok(number >= 739 && number <= 1650);
 });
 
-test('refresh preserves existing placeholder assignments when the model list is reordered', async () => {
-  let rows = [model, { id: 'other' }];
-  const catalog = catalogWith(async () => Response.json({ data: rows }));
+test('refresh preserves existing placeholder assignments when the model list is reordered', async t => {
+  const { agentStateFile } = stateFiles(t);
+  const rows = [model, { id: 'other' }];
+  const catalog = catalogWith(t, rows, { agentStateFile });
   assert.equal((await catalog.ensureAndResolve(id)).magpieModelId, id);
   assert.equal(catalog.resolveModel('MODEL_PLACEHOLDER_M334'), null);
   const original = await catalog.mergeAvailableModels({ models: {} });
-  rows = [...rows].reverse();
-  const refreshed = await catalog.mergeAvailableModels({ models: {} }, { forceRefresh: true });
+  selectModels(agentStateFile, [...rows].reverse());
+  const refreshed = await catalog.mergeAvailableModels({ models: {} });
   assert.deepEqual(refreshed.models, original.models);
   const slot = original.models[`magpie/${id}-high`].model;
   assert.equal(catalog.resolveModel(slot).magpieModelId, id);
 });
 
-test('ownership follows the configured prefix and prior slots, with native aliases taking precedence', async () => {
-  let rows = [{ id }];
-  const catalog = new ModelCatalog({ magpieUrl, modelPrefix: 'custom/', cacheTtlMs: 0, fetchImpl: async () => {
-    if (!rows) throw new Error('offline');
-    return Response.json({ data: rows });
-  } });
+test('ownership follows the configured prefix and prior slots, with native aliases taking precedence', async t => {
+  const { agentStateFile } = stateFiles(t);
+  const catalog = catalogWith(t, [{ id }], { agentStateFile, modelPrefix: 'custom/' });
   const key = `custom/${id}`;
   assert.equal(catalog.ownsIdentifier('models/custom/missing'), true);
   assert.equal(catalog.ownsIdentifier('magpie/missing'), true);
   assert.equal(catalog.ownsIdentifier('MODEL_PLACEHOLDER_M334'), false);
   const original = await catalog.mergeAvailableModels({ models: {} });
   const slot = original.models[key].model;
-  rows = null;
+  rmSync(agentStateFile);
   for (const alias of [key, slot]) {
     assert.equal(catalog.ownsIdentifier(alias), true);
     assert.equal(await catalog.ensureAndResolve(alias), null);
   }
-  rows = [{ id: 'replacement' }];
+  selectModels(agentStateFile, [{ id: 'replacement' }]);
   const updated = await catalog.mergeAvailableModels({ models: {} });
   assert.notEqual(updated.models['custom/replacement'].model, slot);
   assert.equal(catalog.resolveModel(slot), null);
   assert.equal(catalog.ownsIdentifier(slot), true);
-  rows = [{ id }];
+  selectModels(agentStateFile, [{ id }]);
   const restored = await catalog.mergeAvailableModels({ models: {} });
   assert.equal(restored.models[key].model, slot);
   const modelUrl = `provider://${key}`;
@@ -477,14 +452,15 @@ test('ownership follows the configured prefix and prior slots, with native alias
   }
 });
 
-test('picker refresh follows Magpie renames while preserving auto and group route IDs', async () => {
+test('picker refresh follows Magpie renames while preserving auto and group route IDs', async t => {
   const data = [
     { id: 'auto/demo.2', magpie_label: 'Automatic', display_name: 'Display', name: 'Old' },
     { id: 'group/private/team.1', display_name: 'Team', name: 'Old' },
     { id: 'remote/group/name', name: 'Shared' },
     { id: 'plain' },
   ];
-  const catalog = catalogWith(async () => Response.json({ data }));
+  const { agentStateFile } = stateFiles(t);
+  const catalog = catalogWith(t, data, { agentStateFile });
   const native = { models: {} };
   const result = await catalog.mergeAvailableModels(native);
   assert.deepEqual(Object.values(result.models).map(row => row.displayName), ['Automatic', 'Team', 'Shared', 'plain']);
@@ -493,30 +469,66 @@ test('picker refresh follows Magpie renames while preserving auto and group rout
     assert.equal(catalog.resolveModel(id).magpieModelId, id);
   }
   data[0].magpie_label = 'Renamed';
-  const updated = await catalog.mergeAvailableModels(native, { forceRefresh: true });
+  selectModels(agentStateFile, data);
+  const updated = await catalog.mergeAvailableModels(native);
   assert.equal(updated.models['magpie/auto/demo.2'].displayName, 'Renamed');
   assert.equal(updated.models['magpie/auto/demo.2'].model, result.models['magpie/auto/demo.2'].model);
 });
 
-test('catalog supports alternate reasoning metadata and the Gemini discovery fallback', async () => {
-  const [modelInfo] = await fetchMagpieModels(magpieUrl, {
-    fetchImpl: async () => Response.json({ data: [{ id, supported_reasoning_levels: [{ effort: 'high' }, { effort: 'max' }] }] }),
-  });
-  assert.deepEqual(modelInfo.efforts, ['high', 'max']);
-  const calls = [];
-  const [fallback] = await fetchMagpieModels(magpieUrl, {
-    fetchImpl: async url => {
-      calls.push(new URL(url).pathname);
-      return calls.length === 1 ? new Response(null, { status: 404 }) : Response.json({ models: [{ name: `models/${id}`, displayName: 'Gemini fallback' }] });
+test('agent and catalog agree on upstream limits, input capabilities and preferred reasoning effort', async t => {
+  const modalities = { input: ['text', 'image', 'pdf', 'video'] };
+  const levels = [{ effort: 'high' }, { effort: 'low' }];
+  const rows = [
+    {
+      id: 'explicit', context_length: 12000, outputTokenLimit: 9000,
+      supportsImages: true, supportsPdf: true, supportsVideo: true,
+      supported_reasoning_levels: levels, default_reasoning_level: 'low',
     },
+    { id: 'inferred', modalities, reasoning_levels: ['high', 'low'], default_reasoning_effort: 'low' },
+    { id: 'disabled', modalities, supports_images: false, supports_pdf: false, supports_video: false },
+    { id: 'pdf', supports_pdf: true }, { id: 'video', supports_video: true },
+  ];
+  const { agentStateFile } = stateFiles(t);
+  const catalog = catalogWith(t, rows, { agentStateFile });
+  const saved = JSON.parse(readFileSync(agentStateFile, 'utf8')).models;
+  assert.deepEqual(saved[0], {
+    id: 'explicit', name: 'explicit', context: 12000, output: 9000,
+    images: true, pdf: true, video: true, efforts: levels, defaultEffort: 'low',
   });
-  assert.deepEqual(calls, ['/v1/models', '/v1beta/models']);
-  assert.equal(fallback.id, id);
-  assert.equal(fallback.displayName, 'Gemini fallback');
+  assert.deepEqual(saved[1].modalities, modalities);
+  assert.equal(saved[1].defaultEffort, 'low');
+  const selected = await catalog.getMagpieModels();
+  const picker = await catalog.mergeAvailableModels({ models: {}, groupedModels: {} });
+  for (const id of ['explicit', 'inferred']) {
+    assert.equal(catalog.resolveModel(id).effort, 'low');
+    assert.equal(picker.groupedModels[`magpie/${id}`].defaultThinkingSuffix, 'low');
+    for (const effort of ['high', 'low']) {
+      const row = picker.models[`magpie/${id}-${effort}`];
+      assert.equal(row.supportsImages, true);
+      assert.equal(row.supportsPdf, true);
+      assert.equal(row.supportsVideo, true);
+      for (const mime of ['image/png', 'application/pdf', 'video/mp4', 'video/webm']) {
+        assert.equal(row.supportedMimeTypes[mime], true, mime);
+      }
+    }
+  }
+  assert.equal(picker.models['magpie/explicit-low'].maxTokens, 12000);
+  assert.equal(picker.models['magpie/explicit-low'].maxOutputTokens, 9000);
+  const disabled = picker.models['magpie/disabled'];
+  assert.deepEqual([disabled.supportsImages, disabled.supportsPdf, disabled.supportsVideo], [false, false, false]);
+  assert.deepEqual(disabled.supportedMimeTypes, { 'text/plain': true });
+  assert.deepEqual(picker.models['magpie/pdf'].supportedMimeTypes, { 'text/plain': true, 'application/pdf': true });
+  assert.deepEqual(picker.models['magpie/video'].supportedMimeTypes, {
+    'text/plain': true, 'video/mp4': true, 'video/webm': true,
+  });
+  // The same metadata should normalize identically if Magpie saves the original fields verbatim.
+  assert.ok(savePrivateJson(agentStateFile, { enabled: true, models: rows }));
+  assert.deepEqual(await catalog.getMagpieModels(), selected);
 });
 
-test('an unreachable gateway leaves the official picker usable and unchanged', async () => {
-  const catalog = catalogWith(async () => { throw new TypeError('offline'); });
+test('without agent state the official picker is unchanged and no gateway is required', async () => {
+  const catalog = new ModelCatalog();
+  assert.equal(catalog.getAgentStatus().gatewayUrl, null);
   const native = { models: { native: { quotaInfo: { remainingFraction: 0.4 } } }, defaultAgentModelId: 'native' };
   const result = await catalog.mergeAvailableModels(native);
   assert.deepEqual(result, native);
@@ -657,13 +669,17 @@ test('symlinks and special files are never read or replaced by private state cac
   store.flush();
   assert.ok(lstatSync(filePath).isSymbolicLink());
   symlinkSync(target, slotsFile);
-  const catalog = createCatalogManager({ slotsFile, magpieUrl, fetchImpl: async () => Response.json({ data: [model] }) });
+  const catalog = catalogWith(t, [model], { slotsFile, agentStateFile });
   await catalog.mergeAvailableModels({ models: {} });
+  assert.equal(catalog.slotsCount, 6);
   assert.ok(lstatSync(slotsFile).isSymbolicLink());
   assert.equal(readFileSync(target, 'utf8'), before);
-  symlinkSync(target, agentStateFile);
-  const unauthorized = createCatalogManager({ agentStateFile, magpieUrl, fetchImpl: async () => Response.json({ data: [model] }) });
-  assert.deepEqual(await unauthorized.getMagpieModels(), []);
+  const selected = `${agentStateFile}.original`;
+  selectModels(selected, [model]);
+  rmSync(agentStateFile);
+  symlinkSync(selected, agentStateFile);
+  assert.deepEqual(await catalog.getMagpieModels(), []);
+  assert.equal(catalog.getAgentStatus().exists, null);
   const directory = join(filePath, '..');
   const memory = createSignatureStore({ filePath: directory });
   memory.rewriteOutboundPayload(responseWith(signed('private')), scope);
@@ -686,11 +702,7 @@ test('streaming reassembles split events and rewrites Gemini payloads before wra
 
 test('agent state is the only allowlist, changes immediately, and clears all routes on disconnect', async t => {
   const { agentStateFile, slotsFile } = stateFiles(t);
-  let calls = 0;
-  const catalog = createCatalogManager({
-    magpieUrl, agentStateFile, slotsFile, allowGatewayFallback: false,
-    fetchImpl: async () => { calls++; return Response.json({ data: [{ id: 'hidden' }] }); },
-  });
+  const catalog = createCatalogManager({ magpieUrl, agentStateFile, slotsFile });
   const native = { models: { google: { model: 'MODEL_PLACEHOLDER_M334' } } };
   assert.deepEqual(await catalog.mergeAvailableModels(native), native);
   assert.equal(catalog.getAgentStatus().connected, false);
@@ -724,7 +736,7 @@ test('agent state is the only allowlist, changes immediately, and clears all rou
   assert.equal(tiny.maxOutputTokens, 25);
   assert.equal((await catalog.ensureAndResolve(tiny.model)).magpieModelId, 'tiny');
 
-  // A same-length change must be visible without waiting for the gateway TTL.
+  // A same-length replacement must revoke the old route immediately.
   state.models[0].id = 'replaced';
   writeFileSync(agentStateFile, JSON.stringify(state));
   utimesSync(agentStateFile, 1, 1);
@@ -742,51 +754,42 @@ test('agent state is the only allowlist, changes immediately, and clears all rou
   assert.equal(catalog.slotsCount, 5);
   assert.equal(catalog.agentGatewayUrl, null);
   assert.deepEqual(await catalog.mergeAvailableModels(native), native);
-  assert.equal(calls, 0);
 });
 
-test('only missing agent state allows standalone gateway discovery, including during a pending refresh', async t => {
+test('disabled, invalid and missing agent state revoke access until a valid selection returns', async t => {
   const { agentStateFile } = stateFiles(t);
-  let resolveFetch;
-  let calls = 0;
-  const catalog = createCatalogManager({
-    magpieUrl, agentStateFile, allowGatewayFallback: true,
-    fetchImpl: async () => { calls++; return new Promise(resolve => { resolveFetch = resolve; }); },
-  });
-  const pending = catalog.ensureAndResolve('magpie/hidden');
-  writeFileSync(agentStateFile, JSON.stringify({ enabled: true, models: [{ id: 'allowed' }] }));
-  resolveFetch(Response.json({ data: [{ id: 'hidden' }] }));
-  assert.equal(await pending, null);
-  assert.equal(catalog.resolveModel('allowed').magpieModelId, 'allowed');
+  const models = [{ id: 'allowed' }];
+  const catalog = catalogWith(t, models, { agentStateFile });
   for (const state of [
-    { enabled: false, models: [{ id: 'allowed' }] }, { enabled: true }, null,
-    { enabled: true, gatewayUrl: 'http://example.test:3425', models: [{ id: 'allowed' }] },
+    { enabled: false, models }, { enabled: true }, null,
+    { enabled: true, gatewayUrl: 'http://example.test:3425', models },
   ]) {
-    writeFileSync(agentStateFile, JSON.stringify(state));
-    assert.deepEqual(await catalog.getMagpieModels({ forceRefresh: true }), []);
+    assert.equal(catalog.resolveModel('allowed').magpieModelId, 'allowed');
+    assert.ok(savePrivateJson(agentStateFile, state));
+    assert.deepEqual(await catalog.getMagpieModels(), []);
     assert.equal(catalog.getAgentStatus().connected, false);
     assert.equal(catalog.agentGatewayUrl, null);
+    assert.equal(await catalog.ensureAndResolve('magpie/allowed'), null);
+    selectModels(agentStateFile, models);
   }
+  assert.equal(catalog.resolveModel('allowed').magpieModelId, 'allowed');
   writeFileSync(agentStateFile, 'bad JSON');
   assert.equal(await catalog.ensureAndResolve('magpie/allowed'), null);
   assert.equal(catalog.getAgentStatus().enabled, null);
   assert.equal(catalog.getAgentStatus().exists, true);
-  assert.equal(calls, 1);
   rmSync(agentStateFile);
-  const gateway = catalog.getMagpieModels();
-  resolveFetch(Response.json({ data: [{ id: 'gateway' }] }));
-  assert.equal((await gateway)[0].id, 'gateway');
-  assert.equal(calls, 2);
+  assert.deepEqual(await catalog.getMagpieModels(), []);
+  assert.equal(catalog.getAgentStatus().exists, false);
+  selectModels(agentStateFile, models);
+  assert.equal(catalog.resolveModel('allowed').magpieModelId, 'allowed');
 });
 
-test('concurrent picker requests respect their own Google keys even when gateway discovery is shared', async () => {
-  let calls = 0;
-  const catalog = catalogWith(async () => { calls++; return Response.json({ data: [{ id: 'selected' }] }); });
+test('concurrent picker requests respect their own Google keys', async t => {
+  const catalog = catalogWith(t, [{ id: 'selected' }]);
   const native = { models: { 'magpie/selected': { model: 'GOOGLE' } } };
   const [first, second] = await Promise.all([
     catalog.mergeAvailableModels(native), catalog.mergeAvailableModels({ models: {} }),
   ]);
-  assert.equal(calls, 1);
   assert.equal(first.models['magpie/selected'].model, 'GOOGLE');
   assert.equal(first.models['magpie/selected~2'].displayName, 'selected');
   assert.equal(second.models['magpie/selected'].displayName, 'selected');
@@ -794,17 +797,14 @@ test('concurrent picker requests respect their own Google keys even when gateway
 
 test('late picker and signature updates from a draining instance cannot overwrite new state', async t => {
   const { slotsFile, filePath } = stateFiles(t);
-  let release;
-  const previous = new ModelCatalog({ slotsFile, magpieUrl, fetchImpl: () => new Promise(resolve => { release = resolve; }) });
+  const previous = catalogWith(t, [model], { slotsFile });
   const signatures = createSignatureStore({ filePath });
-  const delayed = previous.mergeAvailableModels({ models: {} });
   previous.stopPersisting();
   signatures.stopPersisting();
-  const current = new ModelCatalog({ slotsFile, magpieUrl, fetchImpl: async () => Response.json({ data: [{ id: 'new' }] }) });
+  const current = catalogWith(t, [{ id: 'new' }], { slotsFile });
   await current.mergeAvailableModels({ models: {} });
   createSignatureStore({ filePath }).rewriteOutboundPayload(responseWith(signed('current')), scope);
-  release(Response.json({ data: [model] }));
-  await delayed;
+  await previous.mergeAvailableModels({ models: {} });
   signatures.rewriteOutboundPayload(responseWith(signed('late')), scope);
   signatures.flush();
   assert.deepEqual(restored(signatures), signed('late'));
@@ -814,10 +814,10 @@ test('late picker and signature updates from a draining instance cannot overwrit
 });
 
 test('persistent owners survive cold starts, hash collisions, removal and learned Google slot claims', async t => {
-  const { slotsFile } = stateFiles(t);
+  const { agentStateFile, slotsFile } = stateFiles(t);
   // Both fixture IDs hash to M334. Retiring the first must force the second to probe.
   let rows = [{ id: 'collision-521' }];
-  const restart = () => createCatalogManager({ slotsFile, magpieUrl, fetchImpl: async () => Response.json({ data: rows }) });
+  const restart = () => catalogWith(t, rows, { agentStateFile, slotsFile });
   const initial = await restart().mergeAvailableModels({ models: {} });
   const slot = initial.models['magpie/collision-521'].model;
   assert.equal(slot, 'MODEL_PLACEHOLDER_M334');
@@ -848,9 +848,9 @@ test('persistent owners survive cold starts, hash collisions, removal and learne
 });
 
 test('an exhausted pool reclaims only the oldest inactive binding and never evicts an active model', async t => {
-  const { slotsFile } = stateFiles(t);
+  const { agentStateFile, slotsFile } = stateFiles(t);
   const rows = Array.from({ length: 979 }, (_, i) => ({ id: `model-${i}` }));
-  const restart = () => new ModelCatalog({ magpieUrl, slotsFile, fetchImpl: async () => Response.json({ data: rows }) });
+  const restart = () => catalogWith(t, rows, { agentStateFile, slotsFile });
   const { models } = await restart().mergeAvailableModels({ models: {} });
   assert.equal(new Set(Object.values(models).map(row => row.model)).size, rows.length);
   const saved = JSON.parse(readFileSync(slotsFile, 'utf8'));
@@ -864,40 +864,38 @@ test('an exhausted pool reclaims only the oldest inactive binding and never evic
   assert.equal(catalog.resolveModel(models['magpie/model-0'].model), null);
   assert.equal(updated.models['magpie/model-2'].model, models['magpie/model-2'].model);
   rows.unshift({ id: 'another' }, { id: 'extra' });
-  const full = await catalog.mergeAvailableModels({ models: {} }, { forceRefresh: true });
+  selectModels(agentStateFile, rows);
+  const full = await catalog.mergeAvailableModels({ models: {} });
   assert.equal(Object.keys(full.models).length, 979);
   for (const [key, row] of Object.entries(updated.models)) assert.equal(full.models[key].model, row.model);
 });
 
-test('expired picker keys stay locally owned after removal or gateway failure', async () => {
-  let rows = [{ id: 'foo', efforts: ['high'] }];
-  const catalog = createCatalogManager({ magpieUrl, cacheTtlMs: 0, fetchImpl: async () => {
-    if (!rows) throw new Error('offline');
-    return Response.json({ data: rows });
-  } });
+test('expired picker keys stay locally owned after removal or disconnect', async t => {
+  const { agentStateFile } = stateFiles(t);
+  const catalog = catalogWith(t, [{ id: 'foo', efforts: ['high'] }], { agentStateFile });
   const key = 'magpie/foo-high';
   assert.equal((await catalog.ensureAndResolve(key)).magpieModelId, 'foo');
-  rows = [];
+  selectModels(agentStateFile, []);
   assert.equal(await catalog.ensureAndResolve(key), null);
   assert.equal(catalog.ownsIdentifier(key), true);
-  rows = null;
+  rmSync(agentStateFile);
   assert.equal(await catalog.ensureAndResolve(key), null);
   assert.equal(catalog.ownsIdentifier(key), true);
   await catalog.mergeAvailableModels({ models: { [key]: { model: 'GOOGLE' } } });
   assert.equal(catalog.ownsIdentifier(key), false);
 });
 
-test('catalog passes through gateway and Gemini token limits and defaults invalid fields independently', async () => {
+test('catalog passes through gateway and Gemini token limits and defaults invalid fields independently', async t => {
   const rows = [
     { id: 'short', context_window: 12000, max_output_tokens: 9000 },
     { id: 'minimum', max_input_tokens: 1, max_output_tokens: 1 },
     { id: 'strings', context_length: '16001', max_output_tokens: '65536' },
-    { name: 'models/gemini', inputTokenLimit: 16384, outputTokenLimit: 65536 },
+    { id: 'gemini', inputTokenLimit: 16384, outputTokenLimit: 65536 },
     { id: 'missing' }, { id: 'zero', context: 0, output: 50 }, { id: 'negative', context: 300, output: -1 },
     { id: 'invalid', context: 'unknown', output: 1.5 },
     { id: 'unsafe', context: Number.MAX_SAFE_INTEGER + 1, output: '9007199254740992' },
   ];
-  const catalog = catalogWith(async () => Response.json({ data: rows }));
+  const catalog = catalogWith(t, rows);
   const picker = await catalog.mergeAvailableModels({ models: {} });
   assert.deepEqual(Object.values(picker.models).map(row => [row.displayName, row.maxTokens, row.maxOutputTokens]), [
     ['short', 12000, 9000], ['minimum', 1, 1], ['strings', 16001, 65536], ['gemini', 16384, 65536],

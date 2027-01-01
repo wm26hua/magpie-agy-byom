@@ -11,11 +11,9 @@ function tokenLimit(value, fallback) {
 }
 
 function normalizeModel(row) {
-  const name = row?.id ?? row?.name;
-  if (typeof name !== 'string') return null;
-  // Magpie IDs are literal. Only Gemini discovery's resource name has a prefix.
-  const id = row.id ?? name.replace(/^models\//, '');
-  if (!id || /[\\\x00-\x1f?#]/.test(id) || id.split('/').some(p => !p || p === '.' || p === '..')) return null;
+  // Magpie IDs are literal, including any leading 'models/'.
+  const id = row?.id;
+  if (typeof id !== 'string' || /[\\\x00-\x1f?#]/.test(id) || id.split('/').some(p => !p || p === '.' || p === '..')) return null;
   const levels = [row.efforts, row.reasoning_levels, row.supported_reasoning_levels].filter(Array.isArray).flat();
   const efforts = [...new Set(levels.map(item => String(item?.effort ?? item).toLowerCase())
     .filter(level => Object.hasOwn(LEVEL, level)))];
@@ -23,8 +21,7 @@ function normalizeModel(row) {
     levels.find(item => item?.default || item?.is_default)?.effort;
   const candidate = String(preferred?.effort ?? preferred).toLowerCase();
   const defaultEffort = efforts.includes(candidate) ? candidate : efforts.includes('high') ? 'high' : efforts[0] ?? '';
-  // Gemini discovery uses name for the resource path and displayName for its label.
-  const label = row.magpie_label || row.display_name || (row.id ? row.name : row.displayName);
+  const label = row.label || row.magpie_label || row.display_name || row.name || row.displayName;
   const context = row.context ?? row.context_window ?? row.context_length ?? row.max_input_tokens ?? row.inputTokenLimit;
   const output = row.output ?? row.max_output_tokens ?? row.outputTokenLimit;
   return {
@@ -32,7 +29,9 @@ function normalizeModel(row) {
     displayName: typeof label === 'string' && label ? label : id,
     contextWindow: tokenLimit(context, 200_000),
     maxOutputTokens: tokenLimit(output, 32_768),
-    supportsImages: Boolean(row.images ?? row.modalities?.input?.includes?.('image') ?? row.supportsImages ?? row.supports_images),
+    supportsImages: Boolean(row.images ?? row.supports_images ?? row.supportsImages ?? row.modalities?.input?.includes?.('image')),
+    supportsPdf: Boolean(row.pdf ?? row.supports_pdf ?? row.supportsPdf ?? row.modalities?.input?.includes?.('pdf')),
+    supportsVideo: Boolean(row.video ?? row.supports_video ?? row.supportsVideo ?? row.modalities?.input?.includes?.('video')),
     efforts,
     defaultEffort,
   };
@@ -45,26 +44,6 @@ function normalizeModels(rows) {
     if (model && !models.has(model.id)) models.set(model.id, model);
   }
   return [...models.values()];
-}
-
-export async function fetchMagpieModels(magpieUrl, { fetchImpl = fetch, timeoutMs = 5000 } = {}) {
-  const signal = AbortSignal.timeout(timeoutMs);
-  for (const path of ['/v1/models', '/v1beta/models']) {
-    try {
-      const res = await fetchImpl(magpieUrl.replace(/\/+$/, '') + path, { signal, redirect: 'error' });
-      if (!res.ok) {
-        await res.body?.cancel();
-        continue;
-      }
-      const data = await res.json();
-      const rows = data.data ?? data.models;
-      if (!Array.isArray(rows)) continue;
-      return normalizeModels(rows);
-    } catch {
-      if (signal.aborted) break;
-    }
-  }
-  throw new Error('Cannot load the Magpie model catalog');
 }
 
 const SLOT_IDS = [[334, 399], [738, 1650]].flatMap(([first, last]) =>
@@ -144,6 +123,11 @@ function catalogRow(model, route) {
   if (model.supportsImages) {
     for (const type of ['png', 'jpeg', 'webp', 'gif']) supportedMimeTypes[`image/${type}`] = true;
   }
+  if (model.supportsPdf) supportedMimeTypes['application/pdf'] = true;
+  if (model.supportsVideo) {
+    supportedMimeTypes['video/mp4'] = true;
+    supportedMimeTypes['video/webm'] = true;
+  }
   return {
     model: placeholder,
     displayName,
@@ -153,8 +137,8 @@ function catalogRow(model, route) {
     recommended: true,
     quotaInfo: { remainingFraction: 1 },
     supportsImages: model.supportsImages,
-    supportsVideo: false,
-    supportsPdf: false,
+    supportsVideo: model.supportsVideo,
+    supportsPdf: model.supportsPdf,
     supportsThinking: Boolean(effort),
     supportsThoughtCirculation: Boolean(effort),
     thinkingLevel: LEVEL[effort] ?? 0,
@@ -211,47 +195,27 @@ function groupKey({ catalogKey, effort }) {
 
 export class ModelCatalog {
   #models;
-  #pending;
-  #lastUpdatedAt = null;
+  #lastUpdatedAt;
   #aliases = new Map();
   #routes = new Map();
   #native = null;
   #slots;
   #agentStateFile;
-  #allowGatewayFallback;
   #agentStamp;
   #agentEnabled;
   #mode;
   #agentGatewayUrl = null;
 
-  constructor({
-    magpieUrl, modelPrefix = 'magpie/', cacheTtlMs = 15_000, fetchImpl = fetch, timeoutMs = 5000,
-    agentStateFile, allowGatewayFallback = true, slotsFile,
-  } = {}) {
+  constructor({ magpieUrl, modelPrefix = 'magpie/', agentStateFile, slotsFile } = {}) {
     this.magpieUrl = magpieUrl;
     this.modelPrefix = modelPrefix;
-    this.cacheTtlMs = cacheTtlMs;
-    this.fetchImpl = fetchImpl;
-    this.timeoutMs = timeoutMs;
     this.#slots = new SlotPool(slotsFile);
     this.#agentStateFile = agentStateFile;
-    this.#allowGatewayFallback = allowGatewayFallback;
     this.#syncAgent();
   }
 
-  #setModels(models) {
-    this.#models = models;
-    this.#lastUpdatedAt = models ? Date.now() : null;
-    if (models) this.#index();
-    else {
-      this.#routes.clear();
-      this.#aliases.clear();
-    }
-  }
-
   #syncAgent() {
-    // The state file is the entire allowlist, including when it is empty. Only
-    // absence permits standalone gateway discovery. Never fall back on errors.
+    // The agent state is the entire allowlist. Losing access revokes all routes.
     let stamp = 'unreadable';
     let mode = 'invalid';
     let enabled = null;
@@ -263,14 +227,14 @@ export class ModelCatalog {
       if (stamp === this.#agentStamp) return;
       if (!stat) {
         enabled = false;
-        mode = this.#allowGatewayFallback ? 'gateway' : 'disconnected';
+        mode = 'disconnected';
       } else {
         const state = readPrivateJson(this.#agentStateFile, stat);
         if (state?.gatewayUrl !== undefined) gatewayUrl = baseUrl('gatewayUrl', state.gatewayUrl);
         enabled = state?.enabled === true;
         if (state?.enabled === false) mode = 'disabled';
         if (enabled && Array.isArray(state.models)) {
-          models = normalizeModels(state.models.filter(row => typeof row?.id === 'string'));
+          models = normalizeModels(state.models);
           mode = 'agent';
         }
       }
@@ -281,7 +245,10 @@ export class ModelCatalog {
     this.#agentEnabled = enabled;
     this.#mode = mode;
     this.#agentGatewayUrl = mode === 'agent' ? gatewayUrl : null;
-    this.#setModels(mode === 'gateway' ? undefined : models);
+    this.#models = models;
+    this.#lastUpdatedAt = Date.now();
+    this.#index();
+    return true;
   }
 
   get slotsCount() {
@@ -299,30 +266,18 @@ export class ModelCatalog {
 
   getAgentStatus() {
     this.#syncAgent();
+    const gateway = this.#agentGatewayUrl ?? this.magpieUrl;
     return {
       exists: this.#agentStamp === 'unreadable' ? null : this.#agentStamp !== 'missing',
       enabled: this.#agentEnabled, connected: this.#mode === 'agent',
-      mode: this.#mode, modelCount: this.#models?.length ?? 0,
-      gatewayUrl: this.#agentGatewayUrl ?? this.magpieUrl,
+      mode: this.#mode, modelCount: this.#models.length,
+      gatewayUrl: URL.canParse(gateway) ? new URL(gateway).origin : null,
     };
   }
 
-  async getMagpieModels({ forceRefresh = false } = {}) {
+  async getMagpieModels() {
     this.#syncAgent();
-    if (this.#mode !== 'gateway') return this.#models;
-    if (!forceRefresh && this.#models && Date.now() - this.#lastUpdatedAt < this.cacheTtlMs) return this.#models;
-    this.#pending ??= fetchMagpieModels(this.magpieUrl, this).then(models => {
-      // Agent connection can race an outstanding standalone discovery request.
-      this.#syncAgent();
-      if (this.#mode === 'gateway') this.#setModels(models);
-      return this.#models;
-    }, error => {
-      this.#syncAgent();
-      if (this.#mode !== 'gateway') return this.#models;
-      this.#setModels(undefined);
-      throw error;
-    }).finally(() => { this.#pending = undefined; });
-    return this.#pending;
+    return this.#models;
   }
 
   #index() {
@@ -386,24 +341,13 @@ export class ModelCatalog {
     this.#aliases = aliases;
   }
 
-  async mergeAvailableModels(officialResponse, { forceRefresh = false } = {}) {
+  async mergeAvailableModels(officialResponse) {
     const doc = structuredClone(officialResponse);
     if (!doc || typeof doc !== 'object' || Array.isArray(doc) || doc.error) return doc;
     if (doc.models != null && (typeof doc.models !== 'object' || Array.isArray(doc.models))) return doc;
-    const native = nativeIdentifiers(doc);
-    this.#native = native;
-    const previous = this.#models;
-    try {
-      await this.getMagpieModels({ forceRefresh });
-    } catch {
-      return doc;
-    }
-    // Concurrent picker requests may share discovery but report different
-    // Google slots. Always build this response against its own native IDs.
-    if (this.#models === previous || this.#native !== native) {
-      this.#native = native;
-      this.#index();
-    }
+    this.#native = nativeIdentifiers(doc);
+    // Native slots can change even when the agent state has not.
+    if (!this.#syncAgent()) this.#index();
     const grouped = doc.groupedModels;
     const models = new Map(this.#models.map(model => [model.id, model]));
     const keys = [];
@@ -427,10 +371,6 @@ export class ModelCatalog {
 
   resolveModel(identifier) {
     this.#syncAgent();
-    return this.#lookup(identifier);
-  }
-
-  #lookup(identifier) {
     if (typeof identifier !== 'string') return null;
     const key = normalizeIdentifier(identifier);
     if (this.#native?.has(key)) return null;
@@ -447,19 +387,13 @@ export class ModelCatalog {
   }
 
   async ensureAndResolve(identifier) {
-    if (typeof identifier !== 'string' || !identifier || this.#native?.has(normalizeIdentifier(identifier))) return null;
-    try {
-      await this.getMagpieModels();
-    } catch {
-      return null;
-    }
-    return this.#lookup(identifier);
+    return this.resolveModel(identifier);
   }
 
   getStats() {
     this.#syncAgent();
     return {
-      cachedModelCount: this.#models?.length ?? 0,
+      cachedModelCount: this.#models.length,
       routeCount: this.#routes.size,
       lastUpdatedAt: this.#lastUpdatedAt,
     };

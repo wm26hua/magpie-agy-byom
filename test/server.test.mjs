@@ -10,6 +10,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { deflateSync, gzipSync } from 'node:zlib';
+import { connect } from '../plugin/agent.js';
 import { resolveTransportBinarySpec } from '../src/google-transport.mjs';
 import { createBridgeServer, listenLoopback } from '../src/server.mjs';
 import { SIGNATURE_STANDIN } from '../src/signatures.mjs';
@@ -44,6 +45,8 @@ const asEvent = frame => `data: ${JSON.stringify(frame)}\n\n`;
 const officialBody = ' { "native" : true, "response" : {"extra":1} }\n';
 const officialStream = ': keepalive\r\n\r\ndata: {"response":{"native":true}}\r\n\r\n';
 
+const validators = { etag: '"fixture-tag"', 'content-md5': 'Zml4dHVyZQ==', 'content-digest': 'sha-256=:Zml4dHVyZQ==:' };
+const defaultModels = [{ id, display_name: 'Demo', reasoning_levels: ['low', 'high', 'max'] }];
 const isolated = { agentStateFile: null, slotsFile: null, signaturesFile: null, googleTransport: 'fetch', autoDownload: false };
 
 function tempDirectory(t) {
@@ -67,6 +70,7 @@ async function mock(t, respond) {
     const record = { method: req.method, url: req.url, headers: req.headers, body };
     requests.push(record);
     res.setHeader('content-type', 'application/json');
+    for (const [name, value] of Object.entries(validators)) res.setHeader(name, value);
     res.setHeader('x-bridge-private', 'fixture-private');
     res.setHeader('connection', 'keep-alive, x-local-hop');
     res.setHeader('x-local-hop', 'fixture-hop');
@@ -78,9 +82,12 @@ async function mock(t, respond) {
 }
 
 async function fixture(t, {
-  catalogStatus = 200, officialStatus = 200, generate, stream, nativeStream, officialModels = native,
-  data = [{ id, display_name: 'Demo', reasoning_levels: ['low', 'high', 'max'] }], ...options
+  officialStatus = 200, generate, stream, nativeStream, officialModels = native,
+  agentStateFile, data = agentStateFile ? undefined : defaultModels, ...options
 } = {}) {
+  // Preserve explicitly supplied state across restarts, including a disconnected agent.
+  agentStateFile ??= stateFiles(t).agentStateFile;
+  if (data) writeFileSync(agentStateFile, JSON.stringify(connect({ models: data })));
   const official = await mock(t, ({ url }, res) => {
     res.setHeader('x-test-origin', 'official');
     res.setHeader('set-cookie', ['first=test; HttpOnly', 'second=test; SameSite=Lax']);
@@ -96,11 +103,7 @@ async function fixture(t, {
     }
     res.end(officialBody);
   });
-  const magpie = await mock(t, ({ url, method }, res) => {
-    if (method === 'GET' && ['/v1/models', '/v1beta/models'].includes(url)) {
-      res.statusCode = catalogStatus;
-      return res.end(JSON.stringify(catalogStatus === 200 ? { data } : { error: 'offline' }));
-    }
+  const magpie = await mock(t, ({ url }, res) => {
     if (url.includes(':streamGenerateContent')) {
       res.setHeader('content-type', 'text/event-stream');
       if (stream) return stream(res);
@@ -111,7 +114,7 @@ async function fixture(t, {
     res.end(JSON.stringify(answer));
   });
   const bridge = createBridgeServer({
-    host: '127.0.0.1', port: 0, officialUrl: official.url, magpieUrl: magpie.url, ...isolated, ...options,
+    host: '127.0.0.1', port: 0, officialUrl: official.url, magpieUrl: magpie.url, ...isolated, agentStateFile, ...options,
   });
   await bridge.start();
   t.after(() => bridge.stop());
@@ -126,7 +129,8 @@ async function fixture(t, {
 
 function assertClean(requests) {
   for (const { headers, url, method } of requests) {
-    if (method === 'POST') assert.equal(headers['user-agent'], 'antigravity/magpie-agy-byom');
+    assert.equal(method, 'POST');
+    assert.equal(headers['user-agent'], 'antigravity/magpie-agy-byom');
     assert.equal(headers['x-magpie-session'], undefined);
     assert.equal(headers['x-bridge-local'], undefined);
     for (const name of Object.keys(headers)) {
@@ -168,17 +172,16 @@ test('available models retain all native rows and expose selectable Magpie varia
   assert.equal(picker.models[highKey].apiProvider, 'API_PROVIDER_OPENAI_RESPONSES_VERTEX');
   assert.notEqual(picker.models[highKey].model, native.models['gemini-pro'].model);
   assert.equal(official[0].headers.authorization, googleHeaders.authorization);
-  assert.equal(magpie[0].url, '/v1/models');
-  assertClean(magpie);
+  assert.equal(magpie.length, 0);
 });
 
-test('Magpie discovery failure leaves the native picker available', async t => {
-  const { request, magpie } = await fixture(t, { catalogStatus: 500 });
+test('disconnected agent leaves the native picker and its validators unchanged', async t => {
+  const { request, magpie } = await fixture(t, stateFiles(t));
   const response = await request('/v1internal:fetchAvailableModels', {});
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), native);
-  assert.ok(magpie.length > 0);
-  assertClean(magpie);
+  assert.equal(await response.text(), JSON.stringify(native));
+  for (const [name, value] of Object.entries(validators)) assert.equal(response.headers.get(name), value);
+  assert.equal(magpie.length, 0);
 });
 
 test('official picker failure retains its status and exact body without probing Magpie', async t => {
@@ -201,7 +204,7 @@ test('native generation passes envelopes and official JSON or SSE through byte-f
     assert.equal(official.at(-1).body, body);
     assert.equal(official.at(-1).headers.authorization, googleHeaders.authorization);
   }
-  assert.equal(magpie.filter(r => r.method === 'POST').length, 0);
+  assert.equal(magpie.length, 0);
 });
 
 async function assertUnavailable(response) {
@@ -211,9 +214,9 @@ async function assertUnavailable(response) {
   });
 }
 
-for (const catalogStatus of [200, 503]) {
-  test(`unknown Magpie IDs stay local for all three actions with catalog status ${catalogStatus}`, async t => {
-    const { request, magpie, official } = await fixture(t, { catalogStatus });
+for (const connected of [true, false]) {
+  test(`unknown Magpie IDs stay local for all three actions when ${connected ? 'connected' : 'disconnected'}`, async t => {
+    const { request, magpie, official } = await fixture(t, connected ? {} : stateFiles(t));
     const missing = 'magpie/removed';
     await assertUnavailable(await request('/v1internal:generateContent', { model: missing, request: prompt }));
     await assertUnavailable(await request('/v1internal:streamGenerateContent?alt=sse', {
@@ -223,24 +226,23 @@ for (const catalogStatus of [200, 503]) {
     await assertUnavailable(await request('/v1internal:countTokens', { request: count }));
     await assertUnavailable(await request('/v1internal:countTokens', count));
     assert.equal(official.length, 0);
-    assert.ok(magpie.every(r => r.method === 'GET'));
+    assert.equal(magpie.length, 0);
   });
 }
 
 test('expired Magpie keys and placeholders cannot send a prompt to Google or a replacement model', async t => {
-  const data = [{ id }];
-  const { request, official, magpie } = await fixture(t, { data, catalogCacheTtlMs: 0 });
+  const { bridge, request, official, magpie } = await fixture(t, { data: [{ id }] });
   const { models } = await (await request('/v1internal:fetchAvailableModels', {})).json();
   const key = `magpie/${id}`;
   const slot = models[key].model;
-  data[0] = { id: 'replacement' };
+  writeFileSync(bridge.config.agentStateFile, JSON.stringify(connect({ models: [{ id: 'replacement' }] })));
   for (const action of ['generateContent', 'streamGenerateContent', 'countTokens']) {
     for (const model of [slot, key, `models/${slot}`, `models/${key}`]) {
       await assertUnavailable(await request(`/v1internal:${action}`, { model, request: prompt }));
     }
   }
   assert.deepEqual(official.map(r => r.url), ['/v1internal:fetchAvailableModels']);
-  assert.ok(magpie.every(r => r.method === 'GET'));
+  assert.equal(magpie.length, 0);
 });
 
 test('native URLs, prefix collisions and unassigned slots preserve the original Google request', async t => {
@@ -256,7 +258,7 @@ test('native URLs, prefix collisions and unassigned slots preserve the original 
     assert.equal(official.at(-1).body, body);
     assert.equal(official.at(-1).headers['user-agent'], googleHeaders['user-agent']);
   }
-  assert.ok(magpie.every(r => r.method === 'GET'));
+  assert.equal(magpie.length, 0);
 });
 
 test('catalog key and placeholder both unwrap to the same isolated Magpie request', async t => {
@@ -302,6 +304,7 @@ test('streaming flushes complete wrapped frames before upstream EOF, handles spl
   const firstRead = Promise.withResolvers();
   const { request, magpie, official } = await fixture(t, {
     async stream(res) {
+      res.setHeader('content-type', 'Text/Event-Stream; charset=utf-8');
       const start = Buffer.from(`: ping\r\n\r\ndata: ${JSON.stringify(frames[0])}\r\n\r\n`);
       const split = start.indexOf('✓') + 1;
       res.write(start.subarray(0, split));
@@ -313,7 +316,7 @@ test('streaming flushes complete wrapped frames before upstream EOF, handles spl
   });
   let text = '';
   try {
-    const response = await request('/v1internal:streamGenerateContent?alt=sse&key=fixture-key', { model: highKey, request: prompt });
+    const response = await request('/v1internal:streamGenerateContent?key=fixture-key', { model: highKey, request: prompt });
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type'), /^text\/event-stream/);
     for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
@@ -327,6 +330,23 @@ test('streaming flushes complete wrapped frames before upstream EOF, handles spl
   assert.equal(magpie.at(-1).url, `/v1beta/models/${id}:high:streamGenerateContent?alt=sse`);
   assert.equal(official.length, 0);
   assertClean(magpie);
+});
+
+test('a non-SSE success from Magpie produces a sanitized 502 before streaming starts', async t => {
+  const { request, magpie, official } = await fixture(t, {
+    stream(res) {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ error: { message: 'fixture-private' } }));
+    },
+  });
+  const response = await request('/v1internal:streamGenerateContent?alt=json', { model: highKey, request: prompt });
+  assert.equal(response.status, 502);
+  assert.match(response.headers.get('content-type'), /^application\/json/);
+  assert.deepEqual(await response.json(), {
+    error: { code: 502, status: 'UNAVAILABLE', message: 'Upstream request failed' },
+  });
+  assert.deepEqual(magpie.map(r => r.url), [`/v1beta/models/${id}:high:streamGenerateContent?alt=sse`]);
+  assert.equal(official.length, 0);
 });
 
 test('stream errors remain top-level errors even with multiline event data', async t => {
@@ -407,7 +427,7 @@ test('loopback aliases cannot share an upstream port, including implicit HTTP an
 });
 
 test('the read-only status page is script-free, uncached and restricted to loopback', async t => {
-  const { request, base, magpieUrl, magpie, official } = await fixture(t);
+  const { request, base, magpieUrl, magpie, official } = await fixture(t, stateFiles(t));
   const response = await request('/?key=fixture-query');
   assert.equal(response.status, 200);
   assert.match(response.headers.get('content-type'), /^text\/html/);
@@ -419,7 +439,7 @@ test('the read-only status page is script-free, uncached and restricted to loopb
   assert.match(html, /<title>magpie-agy-byom 运行状态 · Magpie<\/title>/);
   assert.match(html, /<h1>magpie-agy-byom<\/h1>/);
   assert.match(html, /本机服务运行中/);
-  assert.match(html, /智能体连接状态<\/dt><dd>独立网关模式/);
+  assert.match(html, /智能体连接状态<\/dt><dd>未连接/);
   assert.match(html, /环境配置模式<\/dt><dd><code>app/);
   assert.match(html, /Google 请求转发方式<\/dt><dd>JavaScript fetch/);
   assert.match(html, /已记录槽位数<\/dt><dd>0/);
@@ -448,7 +468,10 @@ test('the read-only status page is script-free, uncached and restricted to loopb
 });
 
 test('health and status expose diagnostics without request identities or upstream credentials', async t => {
-  const { base, request, magpie, magpieUrl, official } = await fixture(t);
+  const magpieUrl = 'http://127.0.0.1:3425';
+  const { base, request, magpie, official } = await fixture(t, {
+    ...stateFiles(t), magpieUrl: `${magpieUrl}/fixture-private`,
+  });
   for (const url of ['/healthz', '/status']) {
     const response = await request(url);
     assert.equal(response.status, 200);
@@ -458,7 +481,7 @@ test('health and status expose diagnostics without request identities or upstrea
     else {
       assert.deepEqual(body, {
         ok: true, host: '127.0.0.1', port: Number(new URL(base).port), listening: true, shellMode: 'app',
-        agentState: { exists: false, enabled: false, connected: false, mode: 'gateway', modelCount: 0, gatewayUrl: magpieUrl },
+        agentState: { exists: false, enabled: false, connected: false, mode: 'disconnected', modelCount: 0, gatewayUrl: magpieUrl },
         slotsCount: 0, signaturesCount: 0, catalog: body.catalog,
         googleTransport: {
           configuredMode: 'fetch', activeTransport: 'fetch', binaryReady: false, downloading: false,
@@ -504,24 +527,25 @@ test('generation and the picker share a live allowlist, including an empty or in
   assertClean(magpie);
 });
 
-test('discovery-only smoke targets the specified gateway and never generates on a native name collision', async t => {
+test('offline smoke uses a fixture or validates a shared picker key without contacting Magpie', async t => {
   const homeDir = tempDirectory(t);
   const configDir = join(homeDir, '.config', 'magpie-agy-byom');
   mkdirSync(configDir, { recursive: true });
   const agent = await mock(t, (_, res) => res.end('{}'));
-  const models = [{ id: 'gemini-smoke-native' }];
-  const gateway = await mock(t, (_, res) => res.end(JSON.stringify({ data: models })));
-  writeFileSync(join(configDir, 'agent-state.json'), JSON.stringify({ enabled: true, gatewayUrl: agent.url, models }));
+  const other = await mock(t, (_, res) => res.end('{}'));
+  const model = 'gemini-smoke-native';
+  const state = connect({ gateway: { url: agent.url }, models: [{ id: model }] });
+  writeFileSync(join(configDir, 'agent-state.json'), JSON.stringify(state));
   const script = fileURLToPath(new URL('../scripts/live-smoke.mjs', import.meta.url));
-  const run = () => promisify(execFile)(process.execPath, [script, '--magpie-url', gateway.url, '--skip-live-gen'], {
+  const run = (...args) => promisify(execFile)(process.execPath, [script, '--skip-live-gen', ...args], {
     env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir }, timeout: 5000,
   });
-  const { stdout } = await run();
-  assert.match(stdout, /PASS +Live model discovery/);
-  models.length = 0;
-  await assert.rejects(run());
-  assert.deepEqual(gateway.requests.map(r => [r.method, r.url]), [['GET', '/v1/models'], ['GET', '/v1/models']]);
-  assert.equal(agent.requests.length, 0);
+  assert.match((await run('--magpie-url', other.url)).stdout, /PASS +Agent model catalog .*simulated Magpie variants/);
+  const shared = ['--model', `magpie/${model}`];
+  assert.match((await run(...shared)).stdout, /PASS +Agent model catalog .*shared Magpie variants/);
+  await assert.rejects(run('--model', model), { stdout: /Requested model missing from picker/ });
+  await assert.rejects(run(...shared, '--magpie-url', other.url), { stdout: /Requested gateway differs/ });
+  assert.equal(agent.requests.length + other.requests.length, 0);
 });
 
 test('a native short ID and the matching Magpie picker key reach different upstreams', async t => {
@@ -534,7 +558,7 @@ test('a native short ID and the matching Magpie picker key reach different upstr
     assert.deepEqual(await (await count(model)).json(), { totalTokens: 7 });
   }
   assert.equal(await (await count('gemini-flash')).text(), officialBody);
-  assert.deepEqual(magpie.map(r => r.url), ['/v1/models', '/v1beta/models/gemini-flash:countTokens', '/v1beta/models/gemini-flash:countTokens']);
+  assert.deepEqual(magpie.map(r => r.url), Array(2).fill('/v1beta/models/gemini-flash:countTokens'));
   assert.deepEqual(official.map(r => r.url), ['/v1internal:fetchAvailableModels', '/v1internal:countTokens']);
   assertClean(magpie);
 });
@@ -565,7 +589,7 @@ test('only exact native model URLs may reach Google, and other URLs cannot selec
     await assertUnavailable(await request('/v1internal:generateContent', { model, request: prompt }));
     await assertUnavailable(await request('/v1internal:countTokens', { model: modelUrl, request: { model, ...prompt } }));
   }
-  assert.deepEqual(magpie.map(r => r.method), ['GET']);
+  assert.equal(magpie.length, 0);
   assert.deepEqual(official.map(r => r.url), ['/v1internal:fetchAvailableModels']);
 });
 
@@ -797,6 +821,7 @@ test('Go preserves Google wire bytes, merges only decodable pickers, and closes 
   const response = await rawPost(`${base}/v1internal:loadCodeAssist?x=1`, original, { authorization: 'fixture-auth' });
   assert.equal(response.statusCode, 200);
   assert.equal(response.headers['content-encoding'], 'gzip');
+  for (const [name, value] of Object.entries(validators)) assert.equal(response.headers[name], value);
   assert.deepEqual(response.headers['set-cookie'], ['test=first', 'test2=second']);
   assert.equal(response.headers['x-bridge-private'], undefined);
   assert.deepEqual(await readBuffer(response), raw);
@@ -821,6 +846,7 @@ test('Go preserves Google wire bytes, merges only decodable pickers, and closes 
     const merged = await rawPost(endpoint, '{}', { 'accept-encoding': name });
     assert.equal(google.requests.at(-1).headers['accept-encoding'], name);
     assert.equal(merged.headers['content-encoding'], undefined);
+    for (const header of Object.keys(validators)) assert.equal(merged.headers[header], undefined);
     const body = await readBuffer(merged);
     if (merged.headers['content-length']) assert.equal(Number(merged.headers['content-length']), body.length);
     const picker = JSON.parse(body);
@@ -837,6 +863,7 @@ test('Go preserves Google wire bytes, merges only decodable pickers, and closes 
     const unchanged = await rawPost(endpoint, '{}');
     assert.equal(unchanged.statusCode, code);
     assert.equal(unchanged.headers['content-encoding'], name);
+    for (const [header, value] of Object.entries(validators)) assert.equal(unchanged.headers[header], value);
     assert.deepEqual(await readBuffer(unchanged), bytes);
   }
   assert.deepEqual(await (await request('/v1internal:countTokens', { model: highKey, request: prompt })).json(), { totalTokens: 7 });
@@ -856,18 +883,23 @@ test('Go preserves Google wire bytes, merges only decodable pickers, and closes 
   assert.equal(child.exitCode, 0);
 });
 
-test('both relays strip response metadata and hop headers while Google cookies remain distinct', async t => {
+test('relays drop private and hop headers and strip validators only on rewritten bodies', async t => {
   const { request } = await fixture(t);
-  for (const [path, model, google] of [
-    ['/v1internal:loadCodeAssist', 'native', true], ['/v1internal:fetchAvailableModels', 'native', true],
-    ['/v1internal:streamGenerateContent', 'gemini-pro', true], ['/v1internal:streamGenerateContent', highKey],
-    ['/v1internal:generateContent', highKey], ['/v1internal:countTokens', highKey],
+  for (const [action, model, rewritten] of [
+    ['loadCodeAssist', 'native', false], ['fetchAvailableModels', 'native', true],
+    ['generateContent', 'gemini-pro', false], ['streamGenerateContent', 'gemini-pro', false],
+    ['generateContent', highKey, true], ['streamGenerateContent', highKey, true], ['countTokens', highKey, false],
   ]) {
-    const response = await request(path, { model, request: prompt });
+    const response = await request(`/v1internal:${action}`, { model, request: prompt });
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('x-bridge-private'), null);
     assert.equal(response.headers.get('x-local-hop'), null);
-    if (google) assert.deepEqual(response.headers.getSetCookie(), ['first=test; HttpOnly', 'second=test; SameSite=Lax']);
+    for (const [name, value] of Object.entries(validators)) {
+      assert.equal(response.headers.get(name), rewritten ? null : value, `${action} ${model} ${name}`);
+    }
+    if (model !== highKey) {
+      assert.deepEqual(response.headers.getSetCookie(), ['first=test; HttpOnly', 'second=test; SameSite=Lax']);
+    }
     await response.text();
   }
 });
@@ -907,7 +939,6 @@ test('wrapped Magpie and raw Google streams tolerate delayed headers and silent 
   const { bridge, request } = await fixture(t, { stream, nativeStream: stream });
   assert.equal(bridge.server.requestTimeout, 0);
   assert.equal(bridge.server.timeout, 0);
-  assert.equal(bridge.catalog.timeoutMs, 5000);
   await Promise.all([
     [highKey, asEvent({ response: frames[0] })],
     ['gemini-flash', frame],

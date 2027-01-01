@@ -49,7 +49,7 @@ test('concurrent host starts share a single bridge, apply bounded options and ru
   const calls = [];
   args.opsModule = { syncShellHookPreference(params) { calls.push(params); } };
   args.options = {
-    gatewayPort: 4242, catalogCacheTtlMs: 1000, shellMode: 'off',
+    gatewayPort: 4242, shellMode: 'off', googleTransport: 'fetch', thoughtSignatureStore: false,
     host: '0.0.0.0', port: 9999, officialUrl: 'http://localhost:8080', homeDir: '/untrusted',
   };
   const [runtime, other] = await Promise.all([startHostRuntime(args), startHostRuntime(args)]);
@@ -64,7 +64,8 @@ test('concurrent host starts share a single bridge, apply bounded options and ru
   assert.equal(bridge.config.magpieUrl, 'http://127.0.0.1:4242');
   assert.equal(bridge.server.requestTimeout, 0);
   assert.equal(bridge.server.timeout, 0);
-  assert.equal(bridge.config.catalogCacheTtlMs, 1000);
+  assert.equal(bridge.config.googleTransport, 'fetch');
+  assert.equal(bridge.config.thoughtSignatureStore, false);
   assert.deepEqual(calls, [{
     homeDir: args.homeDir, env: args.env, platform: args.platform, host, port, shellMode: 'off', skipHealthCheck: true,
   }]);
@@ -292,14 +293,15 @@ test('a shell error is sanitized and leaves the bridge available with safe defau
   const args = sandbox(t);
   const warn = t.mock.method(console, 'warn', () => {});
   const opsModule = { async syncShellHookPreference() { throw new Error('private-profile-data'); } };
-  const options = { gatewayPort: 3426, catalogCacheTtlMs: 300001, shellMode: 'invalid' };
+  const options = { gatewayPort: 3426, shellMode: 'invalid', googleTransport: 'invalid', thoughtSignatureStore: 'false' };
   const { bridge, stop } = await startHostRuntime({ ...args, options, opsModule });
   t.after(stop);
   assert.equal(warn.mock.callCount(), 1);
   assert.match(warn.mock.calls[0].arguments[0], /^magpie-agy-byom /);
   assert.doesNotMatch(warn.mock.calls[0].arguments.join(' '), /private-profile-data/);
   assert.equal(bridge.config.magpieUrl, 'http://127.0.0.1:3425');
-  assert.equal(bridge.config.catalogCacheTtlMs, 15000);
+  assert.equal(bridge.config.googleTransport, 'auto');
+  assert.equal(bridge.config.thoughtSignatureStore, true);
   assert.equal(bridge.config.shellMode, 'app');
   assert.equal((await fetch(`${bridge.getAddress().url}/healthz`)).status, 200);
 });
@@ -314,14 +316,14 @@ test('host authorizes only the connected agent and honors shellMode, private pat
     req.resume();
     res.setHeader('content-type', 'application/json');
     if (req.method === 'POST') return active.resolve(res);
-    res.end('{"data":[{"id":"hidden"}]}');
+    res.writeHead(405).end();
   });
   await listenLoopback(gateway, 0, host);
   t.after(() => new Promise(resolve => gateway.close(resolve)));
   const gatewayPort = gateway.address().port;
   const options = {
     gatewayPort, shellMode: 'all', thoughtSignatureStore: false,
-    allowGatewayFallback: true, agentStateFile: null, slotsFile: null, signaturesFile: null,
+    agentStateFile: null, slotsFile: null, signaturesFile: null,
   };
   args.env.MAGPIE_AGY_BYOM_DRAIN_TIMEOUT_MS = '1250';
   const { bridge, stop } = await startHostRuntime({ ...args, options });

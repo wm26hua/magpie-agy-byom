@@ -1,14 +1,13 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util'
-import { loadConfig, DEFAULT_CONFIG, isGoogleTransport, isShellMode, loadMagpiePluginOptions } from '../src/config.mjs'
+import { loadConfig, DEFAULT_CONFIG, isGoogleTransport, isShellMode } from '../src/config.mjs'
 import { applyBridge, bridgeOrigin, rollbackBridge, runDoctor } from '../src/ops.mjs'
-import { createBridgeServer } from '../src/server.mjs'
 
 const help = `magpie-agy-byom 命令行工具
 
+  本机服务由 Magpie 启动。请在 Magpie 中启用插件并连接智能体，选择要共享的模型。
   magpie-agy-byom <命令> [选项]
 
-  start       启动本机服务，收到 SIGINT 或 SIGTERM 时退出
   status      查看服务地址、环境模式、智能体连接和模型、槽位、签名统计
   doctor      只读检查 Node.js、Magpie 网关、本机服务和环境配置
   apply       配置 shell 或 Windows 用户环境中的 CLOUD_CODE_URL
@@ -16,12 +15,9 @@ const help = `magpie-agy-byom 命令行工具
   help        显示帮助
 
   --host <host>         回环地址（默认 ${DEFAULT_CONFIG.host}）
-  --port <port>         监听端口（默认 ${DEFAULT_CONFIG.port}，仅 start 可用 0）
-  --magpie-url <url>    start 的备用网关地址或 doctor 的指定检查地址
-                        doctor 默认检查智能体网关，未提供地址时使用 ${DEFAULT_CONFIG.magpieUrl}
-  --official-url <url>  start 使用的可信 Cloud Code 地址（默认 ${DEFAULT_CONFIG.officialUrl}）
-  --google-transport <auto|fetch>  start 默认自动下载并校验 Go 转发器，不可用时回退 fetch
-                        选择 fetch 可禁用下载，仅使用 JS fetch
+  --port <port>         插件服务端口（默认 ${DEFAULT_CONFIG.port}）
+  --magpie-url <url>    指定 doctor 检查的本机网关地址
+                        默认检查智能体网关，未提供地址时使用 ${DEFAULT_CONFIG.magpieUrl}
   --home <dir>          目标主目录（Windows 注册表仅限当前用户）
   --shell-mode <app|all|off>  apply 配置范围（默认 app 仅应用，all 包含 agy CLI，off 撤销配置）
                         Windows 上 app 和 all 均为当前用户配置变量
@@ -32,14 +28,13 @@ const help = `magpie-agy-byom 命令行工具
 
 const endpoint = ['host', 'port']
 const allowed = {
-  start: [...endpoint, 'magpie-url', 'official-url', 'google-transport'],
   status: endpoint,
   doctor: [...endpoint, 'magpie-url', 'home'],
   apply: [...endpoint, 'home', 'shell-mode', 'dry-run', 'skip-health-check'],
   rollback: ['home', 'dry-run', 'restore-backup'],
   help: [],
 }
-const strings = new Set(['host', 'port', 'magpie-url', 'official-url', 'home', 'shell-mode', 'google-transport'])
+const strings = new Set(['host', 'port', 'magpie-url', 'home', 'shell-mode'])
 const argv = process.argv.slice(2)
 const asJson = argv.includes('--json')
 
@@ -95,20 +90,6 @@ async function status(config) {
   } catch { throw new Error(`无法获取 ${origin} 的服务状态，请检查端口并运行 doctor。`) }
 }
 
-async function start(config) {
-  const bridge = createBridgeServer({ ...config, allowGatewayFallback: true })
-  await bridge.start()
-  let stopping = false
-  const shutdown = async () => {
-    if (stopping) return
-    stopping = true
-    try { await bridge.stop() } catch { reportError(new Error('magpie-agy-byom 本机服务关闭失败。')) }
-  }
-  process.once('SIGINT', shutdown)
-  process.once('SIGTERM', shutdown)
-  print({ listening: bridge.getAddress().url })
-}
-
 async function main() {
   const { command, flags } = argumentsForCommand()
   if (command === 'help') return asJson ? print({ help }) : console.log(help)
@@ -119,12 +100,7 @@ async function main() {
   if (command === 'doctor') {
     return print(await runDoctor({ homeDir: flags.home, host: flags.host, port: flags.port, magpieUrl: flags['magpie-url'] }))
   }
-  const pluginOptions = command === 'start' ? await loadMagpiePluginOptions() : {}
-  const config = loadConfig({
-    port: flags.port, host: flags.host, magpieUrl: flags['magpie-url'], officialUrl: flags['official-url'],
-    shellMode: flags['shell-mode'], googleTransport: flags['google-transport'], homeDir: flags.home,
-  }, process.env, pluginOptions)
-  if (command === 'start') return start(config)
+  const config = loadConfig({ port: flags.port, host: flags.host, shellMode: flags['shell-mode'], homeDir: flags.home })
   if (command === 'status') return print(await status(config))
   return print(await applyBridge({
     ...local, host: config.host, port: config.port, shellMode: config.shellMode, skipHealthCheck: flags['skip-health-check'],
@@ -132,8 +108,7 @@ async function main() {
 }
 
 function reportError(error) {
-  const message = error.code === 'EADDRINUSE' ? '监听端口已被占用，请用 --port 指定其他端口。'
-    : error.code ? `操作失败（${error.code}），请检查文件权限和网络设置。` : error.message
+  const message = error.code ? `操作失败（${error.code}），请检查文件权限和网络设置。` : error.message
   console.error(asJson ? JSON.stringify({ error: message }) : message)
   process.exitCode = 1
 }

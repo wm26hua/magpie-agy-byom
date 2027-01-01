@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { DEFAULT_CONFIG, loadConfig, parseMagpiePluginOptions } from './config.mjs'
+import { DEFAULT_CONFIG, loadConfig } from './config.mjs'
 import * as ops from './ops.mjs'
 import { createBridgeServer } from './server.mjs'
 
@@ -20,8 +20,8 @@ export function startHostRuntime({
     MAGPIE_AGY_BYOM_GOOGLE_TRANSPORT: env.MAGPIE_AGY_BYOM_GOOGLE_TRANSPORT,
     MAGPIE_AGY_BYOM_GO_HELPER: env.MAGPIE_AGY_BYOM_GO_HELPER,
     MAGPIE_AGY_BYOM_NO_DOWNLOAD: env.MAGPIE_AGY_BYOM_NO_DOWNLOAD,
-  }, parseMagpiePluginOptions(options))
-  const bridge = createBridgeServer({ ...config, env, spawnImpl, allowGatewayFallback: false })
+  }, options)
+  const bridge = createBridgeServer({ ...config, env, spawnImpl })
   const events = [[stdin, 'end'], [stdin, 'close'], [proc, 'SIGTERM'], [proc, 'SIGINT']]
   const windows = platform === 'win32'
   const instanceId = windows ? randomUUID() : undefined

@@ -24,14 +24,21 @@ export function connect({ gateway, models } = {}) {
     const id = entry?.id
     if (typeof id !== 'string' || /[?#\\\x00-\x1f]/.test(id)) continue
     if (id.split('/').some(segment => !segment || segment === '.' || segment === '..')) continue
-    selected.push({
+    const model = {
       id,
-      name: entry.label || entry.magpie_label || entry.display_name || entry.name || id,
-      context: entry.context ?? entry.context_window ?? entry.max_input_tokens,
-      output: entry.output ?? entry.max_output_tokens,
-      images: entry.images ?? entry.supports_images,
+      name: entry.label || entry.magpie_label || entry.display_name || entry.name || entry.displayName || id,
+      context: entry.context ?? entry.context_window ?? entry.context_length ?? entry.max_input_tokens ?? entry.inputTokenLimit,
+      output: entry.output ?? entry.max_output_tokens ?? entry.outputTokenLimit,
+      images: entry.images ?? entry.supports_images ?? entry.supportsImages,
+      pdf: entry.pdf ?? entry.supports_pdf ?? entry.supportsPdf,
+      video: entry.video ?? entry.supports_video ?? entry.supportsVideo,
+      modalities: entry.modalities && typeof entry.modalities === 'object' && !Array.isArray(entry.modalities)
+        ? entry.modalities : undefined,
       efforts: entry.efforts ?? entry.reasoning_levels ?? entry.supported_reasoning_levels,
-    })
+      defaultEffort: entry.default_reasoning_level ?? entry.default_reasoning_effort ?? entry.defaultEffort,
+    }
+    for (const key of Object.keys(model)) if (model[key] === undefined) delete model[key]
+    selected.push(model)
   }
   // A nonempty result keeps Magpie's connection and disconnect/restore lifecycle active.
   return { enabled: true, ...(gatewayUrl ? { gatewayUrl } : {}), models: selected }

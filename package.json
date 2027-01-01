@@ -23,7 +23,6 @@
     "magpie-agy-byom": "./bin/magpie-agy-byom.mjs"
   },
   "scripts": {
-    "start": "node ./bin/magpie-agy-byom.mjs start",
     "test": "node --test test/*.test.mjs",
     "build:transport": "node ./scripts/build-transport.mjs",
     "smoke": "node ./scripts/live-smoke.mjs"
@@ -45,7 +44,6 @@
     ],
     "options": {
       "gatewayPort": 3425,
-      "catalogCacheTtlMs": 15000,
       "shellMode": "app",
       "googleTransport": "auto",
       "thoughtSignatureStore": true

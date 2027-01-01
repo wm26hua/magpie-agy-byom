@@ -1,5 +1,5 @@
 const byId = id => document.getElementById(id)
-const numbers = [byId('gatewayPort'), byId('catalogCacheTtlMs')]
+const port = byId('gatewayPort')
 const mode = byId('shellMode')
 const modes = ['app', 'all', 'off']
 const transport = byId('googleTransport')
@@ -26,16 +26,12 @@ function notify(zh, en, error = false) {
   byId('notice').dataset.error = String(error)
 }
 
-function valid(input, value) {
-  return Number.isInteger(value) && value >= Number(input.min) && value <= Number(input.max) &&
-    !(input.id === 'gatewayPort' && value === 3426)
+function validPort(value) {
+  return Number.isInteger(value) && value >= Number(port.min) && value <= Number(port.max) && value !== 3426
 }
 
 function fill(options) {
-  for (const input of numbers) {
-    const value = options?.[input.id]
-    input.value = valid(input, value) ? value : input.defaultValue
-  }
+  port.value = validPort(options?.gatewayPort) ? options.gatewayPort : port.defaultValue
   mode.value = modes.includes(options?.shellMode) ? options.shellMode : 'app'
   transport.value = options?.googleTransport === 'fetch' ? 'fetch' : 'auto'
   signatures.checked = options?.thoughtSignatureStore !== false
@@ -52,20 +48,17 @@ async function save() {
     transport.focus()
     return
   }
-  const values = { shellMode: mode.value, googleTransport: transport.value, thoughtSignatureStore: signatures.checked }
-  for (const input of numbers) {
-    const value = input.valueAsNumber
-    if (!valid(input, value)) {
-      if (input.id === 'gatewayPort' && value === 3426) {
-        notify('端口 3426 由 magpie-agy-byom 使用。请填写 Magpie 网关端口。', 'Port 3426 is reserved for magpie-agy-byom. Enter the Magpie gateway port.', true)
-      } else {
-        notify(`请输入 ${input.min} 至 ${input.max} 的整数。`, `Enter a whole number from ${input.min} to ${input.max}.`, true)
-      }
-      input.focus()
-      return
+  const gatewayPort = port.valueAsNumber
+  if (!validPort(gatewayPort)) {
+    if (gatewayPort === 3426) {
+      notify('端口 3426 由 magpie-agy-byom 使用。请填写 Magpie 网关端口。', 'Port 3426 is reserved for magpie-agy-byom. Enter the Magpie gateway port.', true)
+    } else {
+      notify(`请输入 ${port.min} 至 ${port.max} 的整数。`, `Enter a whole number from ${port.min} to ${port.max}.`, true)
     }
-    values[input.id] = value
+    port.focus()
+    return
   }
+  const values = { gatewayPort, shellMode: mode.value, googleTransport: transport.value, thoughtSignatureStore: signatures.checked }
   byId('fields').disabled = true
   try {
     await magpie.options.set({ ...await magpie.options.get(), ...values })

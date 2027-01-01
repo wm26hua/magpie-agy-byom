@@ -1,8 +1,6 @@
-import { execFile } from 'node:child_process';
 import { isIPv4 } from 'node:net';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { promisify } from 'node:util';
+import { join } from 'node:path';
 import { normalizeGatewayUrl } from '../plugin/agent.js';
 
 export const DEFAULT_CONFIG = Object.freeze({
@@ -11,7 +9,6 @@ export const DEFAULT_CONFIG = Object.freeze({
   magpieUrl: 'http://127.0.0.1:3425',
   officialUrl: 'https://daily-cloudcode-pa.googleapis.com',
   modelPrefix: 'magpie/',
-  catalogCacheTtlMs: 15_000,
   drainTimeoutMs: 15_000,
   shellMode: 'app',
   googleTransport: 'auto',
@@ -80,35 +77,17 @@ function integer(name, value, min, max) {
   return Number(value);
 }
 
-// Shared by Magpie's in-process host and the optional developer CLI.
 export function parseMagpiePluginOptions(raw) {
   const allowed = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return allowed;
-  const valid = (n, min, max) => Number.isInteger(n) && n >= min && n <= max;
-  if (valid(raw.gatewayPort, 1024, 65535) && raw.gatewayPort !== DEFAULT_CONFIG.port) {
-    allowed.magpieUrl = `http://127.0.0.1:${raw.gatewayPort}`;
+  const { gatewayPort } = raw;
+  if (Number.isInteger(gatewayPort) && gatewayPort >= 1024 && gatewayPort <= 65535 && gatewayPort !== DEFAULT_CONFIG.port) {
+    allowed.magpieUrl = `http://127.0.0.1:${gatewayPort}`;
   }
-  if (valid(raw.catalogCacheTtlMs, 1000, 300_000)) allowed.catalogCacheTtlMs = raw.catalogCacheTtlMs;
   if (isShellMode(raw.shellMode)) allowed.shellMode = raw.shellMode;
   if (isGoogleTransport(raw.googleTransport)) allowed.googleTransport = raw.googleTransport;
   if (typeof raw.thoughtSignatureStore === 'boolean') allowed.thoughtSignatureStore = raw.thoughtSignatureStore;
   return allowed;
-}
-
-export async function loadMagpiePluginOptions({ execFileImpl = execFile } = {}) {
-  // Magpie can identify local installs by the package root.
-  for (const name of ['magpie-agy-byom', dirname(import.meta.dirname)]) {
-    try {
-      const output = await promisify(execFileImpl)('magpie', ['plugin', 'options', name], {
-        encoding: 'utf8', timeout: 2000, maxBuffer: 1024 * 1024, shell: false,
-      });
-      const options = parseMagpiePluginOptions(JSON.parse(output.stdout ?? output));
-      if (Object.keys(options).length) return options;
-    } catch {
-      // Magpie is optional for the CLI. Never include its output in diagnostics.
-    }
-  }
-  return {};
 }
 
 export function loadConfig(overrides = {}, env = process.env, pluginOptions = {}) {
@@ -120,7 +99,7 @@ export function loadConfig(overrides = {}, env = process.env, pluginOptions = {}
   if (typeof modelPrefix !== 'string' || !modelPrefix.trim()) throw new Error('Invalid modelPrefix');
   const port = integer('port', overrides.port ?? env.MAGPIE_AGY_BYOM_PORT ?? defaults.port, 0, 65535);
   const magpieUrl = baseUrl('magpieUrl', overrides.magpieUrl ?? env.MAGPIE_URL ??
-    pluginOptions?.magpieUrl ?? defaults.magpieUrl);
+    options.magpieUrl ?? defaults.magpieUrl);
   const officialUrl = baseUrl('officialUrl', overrides.officialUrl ?? env.OFFICIAL_CLOUD_CODE_URL ?? defaults.officialUrl);
   const shellMode = resolveShellMode(overrides.shellMode === undefined ? options.shellMode : overrides.shellMode);
   const thoughtSignatureStore = overrides.thoughtSignatureStore ?? options.thoughtSignatureStore ?? defaults.thoughtSignatureStore;
@@ -135,8 +114,6 @@ export function loadConfig(overrides = {}, env = process.env, pluginOptions = {}
     magpieUrl,
     officialUrl,
     modelPrefix,
-    catalogCacheTtlMs: integer('catalogCacheTtlMs',
-      overrides.catalogCacheTtlMs ?? options.catalogCacheTtlMs ?? defaults.catalogCacheTtlMs, 0, 2 ** 31 - 1),
     drainTimeoutMs: integer('drainTimeoutMs',
       overrides.drainTimeoutMs ?? env.MAGPIE_AGY_BYOM_DRAIN_TIMEOUT_MS ?? defaults.drainTimeoutMs, 500, 60_000),
     shellMode,

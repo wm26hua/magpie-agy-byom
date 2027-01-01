@@ -6,7 +6,7 @@
 
 在 Magpie 中打开 **Plugins → Discover**，留空搜索框，点击 **Have one in mind? → Install**，粘贴 `wm26hua/magpie-agy-byom` 并确认。
 
-插件随 Magpie 的 Bun 宿主运行，无需另装 Node.js、Go 或启动后台服务。喜欢用命令行的用户也可以运行 `magpie plugin add wm26hua/magpie-agy-byom`。
+插件仅在 Magpie 的 Bun 宿主中运行，由 Magpie 启动和停止本机服务。安装时无需另装 Node.js 或 Go。喜欢用命令行的用户也可以运行 `magpie plugin add wm26hua/magpie-agy-byom`。
 
 默认加载可选的 Go 转发器。首次启用时，若本机缺少当前版本，插件会尝试从 GitHub Releases 下载并校验本机平台的程序。若不希望自动下载，可选择 **仅使用 JS fetch**，或在启动 Magpie 前设置 `MAGPIE_AGY_BYOM_NO_DOWNLOAD=1`。
 
@@ -22,9 +22,13 @@
 
 ## 模型从哪里来
 
-插件采用原生模型列表集成（Pure Native）。Magpie 将勾选的模型同步到私有文件 `~/.config/magpie-agy-byom/agent-state.json`。插件只设置一个启动变量 `CLOUD_CODE_URL`，在 Antigravity 查询 Cloud Code 模型列表时加入授权模型，保留 Google 原有的模型、默认选择和配额。插件不读写 Antigravity 的 `settings.json`。
+Magpie 将智能体中勾选的模型同步到私有文件 `~/.config/magpie-agy-byom/agent-state.json`。这是插件获取 Magpie 模型的唯一来源。更改共享范围后，插件会在下次请求时重新检查授权。
+
+插件只设置一个启动变量 `CLOUD_CODE_URL`，在 Antigravity 查询 Cloud Code 模型列表时加入授权模型，保留 Google 原有的模型、默认选择和配额。插件不读写 Antigravity 的 `settings.json`。
 
 插件将 Magpie 为每个模型配置的上下文窗口和最大输出长度原样传给 Antigravity。只有在 Magpie 未提供有效值时，插件才为对应项使用默认值。上下文窗口默认为 200,000 个 token，最大输出长度默认为 32,768 个 token。
+
+插件将 Magpie 声明的图片、PDF 和视频输入能力（`supportsImages`、`supportsPdf`、`supportsVideo`）传给模型选择器，同时保留可用的推理级别及默认级别。
 
 - **服务运行中，智能体未连接**　请检查第二步。仅启用插件时，仍可使用原生 Google 模型。断开连接、共享列表为空或状态无效时，插件不开放任何 Magpie 模型。
 - **已连接，但某个模型没有出现**　请在智能体的共享列表中确认已勾选该模型。调整共享范围后重新打开模型选择器，再刷新状态页。
@@ -38,12 +42,11 @@
 | 设置 | 默认值 | 说明 |
 | --- | --- | --- |
 | Magpie 网关端口 | `3425` | 范围为 `1024` 至 `65535`，保留端口 `3426` 除外。智能体提供的有效本机网关地址优先 |
-| 模型列表缓存时间 | `15000` 毫秒 | 独立运行时缓存网关列表 1 秒至 5 分钟。智能体共享范围在下次请求时重新检查 |
 | 自动配置 Antigravity 环境 | `app` | `shellMode` 可选 `app`、`all` 或 `off`，详见下表 |
 | Google 请求转发方式 | `auto` | `googleTransport` 可选自动优先 Go 转发器，或 `fetch` 仅使用 JavaScript 并禁用下载 |
 | 工具调用签名恢复 | 开启 | `thoughtSignatureStore` 只为相同会话、基础模型和工具调用恢复匹配的签名 |
 
-生成请求的超时由 Magpie 和 Antigravity 控制。流式响应暂时没有新数据时，插件会继续等待。客户端断开连接时，插件会取消对应的上游请求。
+插件向 Magpie 发送流式请求时会自动为 `streamGenerateContent` 添加 `?alt=sse`，并在转发前确认网关返回的是事件流。显式设置的 `includeThoughts: false` 会保留。生成请求的超时由 Magpie 和 Antigravity 控制。客户端断开连接时，插件会取消对应的上游请求。
 
 ### Google 请求转发方式
 
@@ -88,9 +91,9 @@ npm test
 npm run smoke -- --skip-live-gen
 ```
 
-`status` 查看运行中服务和当前转发方式。`doctor` 只读检查网关、本机服务、环境配置、本地 Go 程序、智能体连接和两类缓存计数。诊断默认使用已连接智能体的网关地址，缺省时检查 `127.0.0.1:3425`，可用 `--magpie-url` 或 `MAGPIE_URL` 指定目标。要独立运行，请先停用插件，再运行 `npm start`。独立模式仅在缺少智能体状态文件时从网关发现模型。已有文件即使为空或无效，也不会放开授权范围。
+命令行工具用于插件诊断和环境管理。`status` 查看服务状态和当前转发方式。`doctor` 只读检查网关连通性、本机服务、环境配置、本地 Go 程序、智能体连接和缓存计数。诊断默认使用已连接智能体的网关地址，缺省时检查 `127.0.0.1:3425`，可用 `--magpie-url` 或 `MAGPIE_URL` 指定目标。模型数只统计智能体授权的模型。`apply` 和 `rollback` 用于手动配置或撤销启动环境，均支持 `--dry-run`。
 
-`npm test` 需要 Go 1.27+，在临时目录编译转发器，使用本机模拟服务。上面的冒烟命令独立查询本机网关，使用 `fetch` 访问模拟的 Google 服务，跳过真实生成和自动下载。它不读取插件的智能体授权或缓存，必要时请用 `--magpie-url` 指定测试网关。**直接运行 `npm run smoke` 会发送三次真实生成请求，可能消耗配额。** 其他选项、验证范围与恢复策略见[设计说明](./DESIGN.md#开发者命令行)。
+`npm test` 需要 Go 1.27+，在临时目录编译转发器，使用本机模拟服务。上面的冒烟命令使用临时智能体状态和模拟的 Google 服务，可离线检查模型列表合并及路由。追加 `--model <id>` 可检查已连接智能体共享的指定模型，仍会跳过真实生成。**直接运行 `npm run smoke` 会向共享模型发送三次真实生成请求，可能消耗配额。** 其他选项、验证范围与恢复策略见[设计说明](./DESIGN.md#开发者命令行)。
 
 ## 致谢与参考项目
 
