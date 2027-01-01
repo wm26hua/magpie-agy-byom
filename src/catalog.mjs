@@ -136,7 +136,7 @@ class SlotPool {
   }
 }
 
-function catalogRow(model, route, wireId) {
+function catalogRow(model, route) {
   const { effort, displayName, placeholder } = route;
   const supportedMimeTypes = { 'text/plain': true };
   if (model.supportsImages) {
@@ -145,8 +145,7 @@ function catalogRow(model, route, wireId) {
   return {
     model: placeholder,
     displayName,
-    modelUrl: `gemini-api://${wireId}`,
-    apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+    apiProvider: 'API_PROVIDER_OPENAI_RESPONSES_VERTEX',
     modelProvider: 'MODEL_PROVIDER_GOOGLE',
     toolFormatterType: 'TOOL_FORMATTER_TYPE_NONE',
     recommended: true,
@@ -201,10 +200,6 @@ function nativeIdentifiers(doc) {
 
 function groupKey({ catalogKey, effort }) {
   return effort ? catalogKey.slice(0, -effort.length - 1) : catalogKey;
-}
-
-function wireName(id, effort) {
-  return effort ? `${id}@${effort}` : id;
 }
 
 export class ModelCatalog {
@@ -421,10 +416,7 @@ export class ModelCatalog {
     for (const route of this.#routes.values()) {
       const model = models.get(route.magpieModelId);
       doc.models ??= {};
-      const wire = wireName(model.id, route.effort);
-      // If the short wire name is reserved, advertise the unique picker key instead.
-      const wireId = this.#lookup(wire) === route ? wire : route.catalogKey;
-      doc.models[route.catalogKey] = catalogRow(model, route, wireId);
+      doc.models[route.catalogKey] = catalogRow(model, route);
       keys.push(route.catalogKey);
       if (route.effort && grouped && typeof grouped === 'object' && !Array.isArray(grouped)) {
         const group = grouped[groupKey(route)] ??= {

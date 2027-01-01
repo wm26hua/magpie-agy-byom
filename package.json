@@ -1,6 +1,6 @@
 {
   "name": "magpie-agy-byom",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "magpie-agy-byom 让你在 Google Antigravity 中使用本机 Magpie 网关提供的模型，并保留原生 Gemini 模型。",
   "author": "wm26hua",
   "license": "MIT",

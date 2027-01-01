@@ -164,7 +164,8 @@ test('available models retain all native rows and expose selectable Magpie varia
   const picker = await response.json();
   assert.equal(picker.defaultAgentModelId, native.defaultAgentModelId);
   for (const [key, row] of Object.entries(native.models)) assert.deepEqual(picker.models[key], row);
-  assert.equal(picker.models[highKey].modelUrl, `gemini-api://${id}@high`);
+  assert.equal(picker.models[highKey].modelUrl, undefined);
+  assert.equal(picker.models[highKey].apiProvider, 'API_PROVIDER_OPENAI_RESPONSES_VERTEX');
   assert.notEqual(picker.models[highKey].model, native.models['gemini-pro'].model);
   assert.equal(official[0].headers.authorization, googleHeaders.authorization);
   assert.equal(magpie[0].url, '/v1/models');
@@ -540,7 +541,7 @@ test('direct models expose a usable picker alias when a native model owns the sh
   const { request, official, magpie } = await fixture(t, { data: [{ id: 'gemini-flash' }] });
   const picker = await (await request('/v1internal:fetchAvailableModels', {})).json();
   const alias = 'magpie/gemini-flash';
-  assert.equal(picker.models[alias].modelUrl, `gemini-api://${alias}`);
+  assert.equal(picker.models[alias].modelUrl, undefined);
   for (const root of ['/models', '/v1/models', '/v1beta/models']) {
     const list = await (await request(root)).json();
     assert.equal(root === '/v1/models' ? list.data[0].id : list.models[0].name, root === '/v1/models' ? alias : `models/${alias}`);
@@ -585,7 +586,8 @@ test('retired slots and wire aliases fail closed across restarts, even before th
   select([{ id, efforts: ['high'] }]);
   const first = await fixture(t, files);
   const { models } = await (await first.request('/v1internal:fetchAvailableModels', {})).json();
-  const { model: slot, modelUrl } = models[highKey];
+  const { model: slot } = models[highKey];
+  const legacyUrl = `gemini-api://${id}@high`;
   assert.equal((await (await first.request('/status')).json()).slotsCount, 1);
   await first.bridge.stop();
 
@@ -598,7 +600,7 @@ test('retired slots and wire aliases fail closed across restarts, even before th
   await second.bridge.stop();
 
   const { request, official, magpie } = await fixture(t, files);
-  for (const model of [slot, `models/${slot}`, highKey, modelUrl, `gemini-api://models/${id}`]) {
+  for (const model of [slot, `models/${slot}`, highKey, legacyUrl, `gemini-api://models/${id}`]) {
     for (const action of ['generateContent', 'streamGenerateContent', 'countTokens']) {
       await assertUnavailable(await request(`/v1internal:${action}`, { request: { generateContentRequest: { model, ...prompt } } }));
     }
@@ -606,7 +608,7 @@ test('retired slots and wire aliases fail closed across restarts, even before th
   }
   // An outer model must not bypass the nested ID's authorization.
   for (const model of ['gemini-flash', 'magpie/replacement']) {
-    const generateContentRequest = { model: modelUrl, ...prompt };
+    const generateContentRequest = { model: legacyUrl, ...prompt };
     await assertUnavailable(await request('/v1internal:generateContent', { model, request: { generateContentRequest } }));
     await assertUnavailable(await request('/v1internal:generateContent', { model, request: prompt, generateContentRequest }));
   }

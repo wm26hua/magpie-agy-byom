@@ -92,7 +92,7 @@ Google 方向默认使用 `https://daily-cloudcode-pa.googleapis.com`，保留 G
 | 用途 | `provider/demo` 的 `high` 变体示例 |
 | --- | --- |
 | 选择器键 | `magpie/provider/demo-high` |
-| 模型地址 | `gemini-api://provider/demo@high` |
+| 接口类型 | `API_PROVIDER_OPENAI_RESPONSES_VERTEX`（不设置 `modelUrl`，请求留在 `CLOUD_CODE_URL` 的 `/v1internal:*` 通道，且避免 `GOOGLE_GEMINI` 的 256K 压缩上限） |
 | 持久槽位 | `MODEL_PLACEHOLDER_M334`，具体编号取决于绑定和原生占用 |
 | 网关路径 | `/v1beta/models/provider/demo:high:generateContent` |
 

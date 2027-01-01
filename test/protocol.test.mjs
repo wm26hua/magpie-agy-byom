@@ -352,14 +352,14 @@ test('catalog preserves native entries and order, skips occupied slots and resol
     assert.match(entry.model, /^MODEL_PLACEHOLDER_M\d+$/);
     assert.ok(!slots.has(entry.model), 'placeholder already allocated');
     slots.add(entry.model);
-    assert.equal(entry.modelUrl, `gemini-api://${id}@${effort}`);
+    assert.equal(entry.modelUrl, undefined);
     assert.equal(entry.thinkingLevel, level);
     assert.equal(entry.supportsImages, true);
     assert.equal(entry.maxTokens, model.context_window);
     assert.equal(entry.maxOutputTokens, model.max_output_tokens);
-    assert.equal(entry.apiProvider, 'API_PROVIDER_GOOGLE_GEMINI');
+    assert.equal(entry.apiProvider, 'API_PROVIDER_OPENAI_RESPONSES_VERTEX');
     assert.equal(entry.modelProvider, 'MODEL_PROVIDER_GOOGLE');
-    for (const alias of [key, entry.model, entry.modelUrl, `${id}@${effort}`, `${id}:${effort}`]) {
+    for (const alias of [key, entry.model, `gemini-api://${id}@${effort}`, `${id}@${effort}`, `${id}:${effort}`]) {
       const route = catalog.resolveModel(alias);
       assert.equal(route?.magpieModelId, id, alias);
       assert.equal(route.effort, effort, alias);
@@ -394,7 +394,8 @@ test('literal IDs outrank effort aliases, and direct discovery offers usable IDs
     for (const [i, row] of advertised.entries()) {
       const route = catalog.resolveModel(row.id);
       assert.equal(route.magpieModelId, data[i].id);
-      assert.equal(catalog.resolveModel(models[route.catalogKey].modelUrl), route);
+      assert.equal(models[route.catalogKey].modelUrl, undefined);
+      assert.equal(catalog.resolveModel(models[route.catalogKey].model), route);
       const path = buildMagpieGeneratePath(route.magpieModelId, route.effort, 'generateContent', { literal: true });
       const expected = row.id === 'demo/chat' ? 'demo/chat:high' : data[i].id.replace(':', '%3A').replace('@', '%40');
       assert.equal(path, `/v1beta/models/${expected}:generateContent`);
@@ -415,9 +416,9 @@ test('IDs resembling enum slots or picker keys cannot hijack other model routes'
     const route = catalog.resolveModel(id);
     assert.equal(route?.magpieModelId, id);
     const row = models[route.catalogKey];
-    assert.equal(row.modelUrl, `gemini-api://${id}`);
+    assert.equal(row.modelUrl, undefined);
     assert.ok(!ids.includes(row.model));
-    for (const alias of [route.catalogKey, row.model, row.modelUrl]) {
+    for (const alias of [route.catalogKey, row.model, `gemini-api://${id}`]) {
       assert.equal(catalog.resolveModel(alias)?.magpieModelId, id, alias);
     }
   }
@@ -491,7 +492,7 @@ test('picker refresh follows Magpie renames while preserving auto and group rout
   const result = await catalog.mergeAvailableModels(native);
   assert.deepEqual(Object.values(result.models).map(row => row.displayName), ['Automatic', 'Team', 'Shared', 'plain']);
   for (const { id } of data) {
-    assert.equal(result.models[`magpie/${id}`].modelUrl, `gemini-api://${id}`);
+    assert.equal(result.models[`magpie/${id}`].modelUrl, undefined);
     assert.equal(catalog.resolveModel(id).magpieModelId, id);
   }
   data[0].magpie_label = 'Renamed';
@@ -723,7 +724,7 @@ test('agent state is the only allowlist, changes immediately, and clears all rou
   state.models[0].id = 'replaced';
   writeFileSync(agentStateFile, JSON.stringify(state));
   utimesSync(agentStateFile, 1, 1);
-  assert.equal(await catalog.ensureAndResolve(row.modelUrl), null);
+  assert.equal(await catalog.ensureAndResolve('gemini-api://selected@high'), null);
   assert.equal(catalog.resolveModel(row.model), null);
   assert.equal(catalog.ownsIdentifier(row.model), true);
   assert.equal(catalog.resolveModel('replaced').magpieModelId, 'replaced');
