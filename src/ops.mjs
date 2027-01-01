@@ -97,7 +97,7 @@ function parseObject(snap) {
 
 function privateDirectory(dir) {
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  if (!lstatSync(dir).isDirectory()) throw new Error('The Antigravity BYOM state directory must be a real directory.')
+  if (!lstatSync(dir).isDirectory()) throw new Error('The magpie-agy-byom state directory must be a real directory.')
   chmodSync(dir, 0o700)
 }
 
@@ -139,7 +139,7 @@ function readState(paths) {
   const state = parseObject(snap)
   const record = paths.profilePath ? state.profile : state.windowsEnv
   if (snap.text !== null && (state.version !== 1 || !isRecord(record))) {
-    throw new Error('Unsupported Antigravity BYOM state. Check the private backups before continuing.')
+    throw new Error('Unsupported magpie-agy-byom state. Check the private backups before continuing.')
   }
   return { snap, state }
 }
@@ -148,7 +148,7 @@ function readState(paths) {
 function installedProfile(paths, state) {
   if (!state.profile) return paths.profilePath
   const { name } = state.profile
-  if (!['.zlogin', '.bash_profile', '.profile'].includes(name)) throw new Error('Invalid login profile in Antigravity BYOM state.')
+  if (!['.zlogin', '.bash_profile', '.profile'].includes(name)) throw new Error('Invalid login profile in magpie-agy-byom state.')
   return path.join(path.dirname(paths.profilePath), name)
 }
 
@@ -412,7 +412,7 @@ export async function applyBridge({
 } = {}) {
   const origin = bridgeOrigin(loadConfig({ host, port }, {}))
   if (!dryRun && !skipHealthCheck && !(await healthy(origin, fetchImpl))) {
-    throw new Error(`Antigravity BYOM did not pass the health check at ${origin}/healthz. Start the service with the same host and port, then retry apply.`)
+    throw new Error(`magpie-agy-byom did not pass the health check at ${origin}/healthz. Start the service with the same host and port, then retry apply.`)
   }
   const paths = getPaths(path.resolve(homeDir), env, platform)
   const saved = readState(paths)
@@ -462,7 +462,7 @@ function removeHook(file, record, backupsDir, restoreBackup = false) {
   if (unchanged && base) {
     if (base.sha256 === null) return [login, null]
     if (restoreBackup) {
-      if (path.dirname(base.dir) !== backupsDir) throw new Error('Invalid backup location in Antigravity BYOM state.')
+      if (path.dirname(base.dir) !== backupsDir) throw new Error('Invalid backup location in magpie-agy-byom state.')
       const backup = snapshot(path.join(base.dir, path.basename(file)))
       if (digest(backup.text) !== base.sha256) throw new Error('Backup checksum mismatch. Retry rollback without --restore-backup.')
       return [login, backup.text, base.mode]

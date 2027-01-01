@@ -68,7 +68,7 @@ async function smoke(bridge, options) {
     });
     if (!response.ok) {
       await response.body?.cancel();
-      throw new CheckFailure(`Antigravity BYOM returned HTTP ${response.status}`);
+      throw new CheckFailure(`magpie-agy-byom returned HTTP ${response.status}`);
     }
     if (!action.startsWith('streamGenerateContent')) return response.json();
     check(response.headers.get('content-type')?.startsWith('text/event-stream'), 'Expected event stream');

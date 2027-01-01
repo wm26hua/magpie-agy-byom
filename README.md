@@ -1,6 +1,6 @@
 # magpie-agy-byom
 
-**Antigravity BYOM** 是一款 Magpie 插件，让你在 Google Antigravity 的模型选择器里直接使用本机 Magpie 网关提供的模型。原生 Gemini 模型、Google 登录状态和配额信息都会保留，子智能体与 `/swarm` 仍由 Antigravity 管理。
+**magpie-agy-byom** 是一款 Magpie 插件，让你在 Google Antigravity 的模型选择器里直接使用本机 Magpie 网关提供的模型。原生 Gemini 模型、Google 登录状态和配额信息都会保留，子智能体与 `/swarm` 仍由 Antigravity 管理。
 
 ## 一键安装
 
@@ -12,21 +12,21 @@
 
 请先完全退出 Antigravity，启动本机 Magpie 网关，并确认至少有一个聊天模型可供智能体使用。
 
-1. **启用插件。** 打开 **Settings → Plugins → Antigravity BYOM**，启用插件。确认已勾选 **自动配置 Antigravity 环境**，如有更改请保存。打开[只读状态页](http://127.0.0.1:3426/)确认服务已启动。
-2. **连接智能体。** 打开 **Agents → Antigravity BYOM**，选择 **Magpie**，点击 **连接（Connect）**。列表中的 **Antigravity** 是 Magpie 内置的另一个智能体。
+1. **启用插件。** 打开 **Settings → Plugins → magpie-agy-byom**，启用插件。确认已勾选 **自动配置 Antigravity 环境**，如有更改请保存。打开[只读状态页](http://127.0.0.1:3426/)确认服务已启动。
+2. **连接智能体。** 打开 **Agents → magpie-agy-byom**，选择 **Magpie**，点击 **连接（Connect）**。列表中的 **Antigravity** 是 Magpie 内置的另一个智能体。
 3. **重新启动 Antigravity。** 新建对话，打开模型选择器，选择 Magpie 模型或原生 Gemini 模型。
 
-日常使用时先启动 Magpie，再打开 Antigravity。对话期间请保持 Magpie 运行。Antigravity BYOM 仅监听本机的 `127.0.0.1:3426`，模型请求和状态页共用这个端口。Magpie 网关默认使用 `3425`。
+日常使用时先启动 Magpie，再打开 Antigravity。对话期间请保持 Magpie 运行。magpie-agy-byom 仅监听本机的 `127.0.0.1:3426`，模型请求和状态页共用这个端口。Magpie 网关默认使用 `3425`。
 
 ### 如果模型没有出现
 
 - **状态页打不开**　确认插件开关已打开，`3426` 端口没有被其他程序占用。保存设置后若插件尚未重新加载，可重启 Magpie。
 - **缓存模型数为 0**　状态页显示“运行中”只表示本机服务已启动。首次查询模型列表后才会填充缓存。打开模型选择器，再刷新状态页。
-- **缺少某个模型**　在 Magpie 中检查该模型是否已共享给 **Antigravity BYOM**，并确认智能体已连接。调整模型名称或共享范围后，Magpie 会自动同步。等缓存过期后再打开模型选择器。
+- **缺少某个模型**　在 Magpie 中检查该模型是否已共享给 **magpie-agy-byom**，并确认智能体已连接。调整模型名称或共享范围后，Magpie 会自动同步。等缓存过期后再打开模型选择器。
 
 ## 插件设置
 
-在 **设置 → 插件 → Antigravity BYOM** 中修改并保存。设置会在 Magpie 重新加载插件后生效。更改环境配置后，请完全退出并重新打开 Antigravity。点击 **复制只读状态页地址**，将地址粘贴到浏览器即可查看运行状态。
+在 **设置 → 插件 → magpie-agy-byom** 中修改并保存。设置会在 Magpie 重新加载插件后生效。更改环境配置后，请完全退出并重新打开 Antigravity。点击 **复制只读状态页地址**，将地址粘贴到浏览器即可查看运行状态。
 
 | 设置 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -48,12 +48,12 @@
 
 ### 与 agy-byom 共存
 
-如果你也在使用 [minhdevtry/agy-byom](https://github.com/minhdevtry/agy-byom)，切换前请先停用它的环境配置，避免两个工具同时设置启动地址。Antigravity BYOM 使用独立的状态目录，保留另一项目的脚本和备份。插件只会在 `AICODE_ENDPOINT_URL` 完全等于 `http://127.0.0.1:24180` 时清除该变量，其他地址保持不变。详见[环境配置与恢复](./DESIGN.md#环境配置与恢复)。
+如果你也在使用 [minhdevtry/agy-byom](https://github.com/minhdevtry/agy-byom)，切换前请先停用它的环境配置，避免两个工具同时设置启动地址。magpie-agy-byom 使用独立的状态目录，保留另一项目的脚本和备份。插件只会在 `AICODE_ENDPOINT_URL` 完全等于 `http://127.0.0.1:24180` 时清除该变量，其他地址保持不变。详见[环境配置与恢复](./DESIGN.md#环境配置与恢复)。
 
 ### 暂停使用或卸载
 
 - **临时停用**　关闭插件开关。Magpie 会断开智能体连接、还原其管理的设置并停止本机服务。Linux 和 macOS 会保留登录代码块，服务离线时它不会改写环境。重启 Antigravity 后即可继续使用原生模型。再次启用时，请重新连接智能体。
-- **卸载插件**　先保持插件开启，取消勾选 **自动配置 Antigravity 环境** 并保存。等插件重新加载后，在 **Agents** 中断开 **Antigravity BYOM**，再到插件设置中卸载并重启 Antigravity。请妥善保管 `~/.config/magpie-agy-byom/backups/` 中的登录配置备份，其中可能含有私人信息。
+- **卸载插件**　先保持插件开启，取消勾选 **自动配置 Antigravity 环境** 并保存。等插件重新加载后，在 **Agents** 中断开 **magpie-agy-byom**，再到插件设置中卸载并重启 Antigravity。请妥善保管 `~/.config/magpie-agy-byom/backups/` 中的登录配置备份，其中可能含有私人信息。
 - **Windows 异常退出后恢复**　断电或强制结束进程可能使变量仍指向离线的本机服务。重新启动 Magpie 并启用插件，取消勾选自动配置选项后保存。开发者也可关闭 Magpie，在源码目录用 Node.js 22 或更高版本运行 `node ./bin/magpie-agy-byom.mjs rollback`。恢复后请重新启动 Antigravity。
 
 ## 数据与安全

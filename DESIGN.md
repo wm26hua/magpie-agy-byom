@@ -1,20 +1,20 @@
 # magpie-agy-byom 设计说明
 
-**Antigravity BYOM** 是 [magpie-agy-byom](https://github.com/wm26hua/magpie-agy-byom) 在 Magpie 中的显示名称。本文依据 Magpie v0.1.6571 的插件接口和 Antigravity 2.43.1 的 Cloud Code 请求格式编写。内部接口可能随版本变化。
+[magpie-agy-byom](https://github.com/wm26hua/magpie-agy-byom) 通过 Magpie 插件将本机网关提供的模型接入 Google Antigravity。本文依据 Magpie v0.1.6571 的插件接口和 Antigravity 2.43.1 的 Cloud Code 请求格式编写。内部接口可能随版本变化。
 
 在 Magpie 的 **Plugins → Discover** 中留空搜索框，选择 **Have one in mind? → Install**，填入 `wm26hua/magpie-agy-byom`。启用和卸载步骤见[使用指南](./README.md)。
 
 ## 整体架构
 
-- **Settings → Plugins → Antigravity BYOM** 控制本机 HTTP 服务和启动环境。启用插件后，服务在 Magpie 的 Bun 宿主中运行。
-- **Agents → Antigravity BYOM** 控制模型同步。连接智能体后，Magpie 将共享模型合并到 Antigravity 设置中。
+- **Settings → Plugins → magpie-agy-byom** 控制本机 HTTP 服务和启动环境。启用插件后，服务在 Magpie 的 Bun 宿主中运行。
+- **Agents → magpie-agy-byom** 控制模型同步。连接智能体后，Magpie 将共享模型合并到 Antigravity 设置中。
 
 原生 Gemini 模型继续使用 Google 服务，子智能体和 `/swarm` 仍由 Antigravity 调度。
 
 ```mermaid
 flowchart LR
     P["Magpie 插件设置"] -->|"保存选项"| H["Magpie 的 Bun 宿主"]
-    H -->|"进程内启动"| B["Antigravity BYOM 127.0.0.1:3426"]
+    H -->|"进程内启动"| B["magpie-agy-byom 127.0.0.1:3426"]
     H -->|"Linux 和 macOS"| L["登录脚本"]
     H -->|"Windows"| W["当前用户环境变量"]
     L -->|"启动时先检查服务状态"| A["Antigravity"]
@@ -43,7 +43,7 @@ Magpie 的[网关路由](https://github.com/yetone/magpie/blob/v0.1.6571/interna
 
 ## 智能体连接与模型同步
 
-[插件智能体](./plugin/agent.js)的 ID 为 `antigravity-byom`，与 [Magpie 内置的 Antigravity 智能体](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/antigravity.go#L117-L130)使用不同的配置文件。连接 **Antigravity BYOM** 后，Magpie 开始管理 `~/.gemini/antigravity/settings.json` 中对应的键。Windows 下的 `~` 由 Magpie 展开为用户主目录 `%USERPROFILE%`。
+[插件智能体](./plugin/agent.js)的 ID 和名称均为 `magpie-agy-byom`，与 [Magpie 内置的 Antigravity 智能体](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/antigravity.go#L117-L130)使用不同的配置文件。连接该智能体后，Magpie 开始管理 `~/.gemini/antigravity/settings.json` 中对应的键。Windows 下的 `~` 由 Magpie 展开为用户主目录 `%USERPROFILE%`。
 
 Magpie 会[合并短时间内的模型列表变更并刷新已连接的智能体](https://github.com/yetone/magpie/blob/v0.1.6571/internal/agent/sync.go#L51-L108)。`connect()` 接收共享模型列表，为 `customModelsConfig.customModels` 生成逐项合并的数据。
 

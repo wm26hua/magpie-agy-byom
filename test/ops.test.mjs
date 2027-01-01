@@ -39,7 +39,9 @@ test('the root package registers one host, an agent and a sandboxed settings pan
   assert.ok(existsSync(new URL(bin[name], dir)));
   assert.equal(main, './plugin/host.js');
   assert.equal(magpie.agent, './plugin/agent.js');
-  assert.equal(magpie.name, 'Antigravity BYOM');
+  assert.equal(magpie.name, name);
+  assert.equal(agent.id, name);
+  assert.equal(agent.name, name);
   assert.equal(Object.hasOwn(magpie, 'page'), false);
   assert.equal(Object.hasOwn(magpie, 'service'), false);
   assert.equal(magpie.permissions?.length ?? 0, 0);
@@ -52,8 +54,8 @@ test('the root package registers one host, an agent and a sandboxed settings pan
   assert.equal(panel.title, magpie.name);
   assert.equal(panel.titles.zh, magpie.name);
   const html = read(new URL(panel.file, dir));
-  assert.match(html, /<title data-en="Antigravity BYOM settings">Antigravity BYOM 设置<\/title>/);
-  assert.match(html, /<h2>Antigravity BYOM<\/h2>/);
+  assert.match(html, /<title data-en="magpie-agy-byom settings">magpie-agy-byom 设置<\/title>/);
+  assert.match(html, /<h2>magpie-agy-byom<\/h2>/);
   const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)];
   const sources = scripts.map(([, attributes, code]) => {
     assert.equal(code.trim(), '', 'Magpie disallows inline scripts');
@@ -80,7 +82,7 @@ test('CLI help identifies the plugin and its command', async () => {
     cwd: new URL('../', import.meta.url),
   });
   const { help } = JSON.parse(stdout);
-  assert.match(help, /Antigravity BYOM/);
+  assert.match(help, /^magpie-agy-byom 命令行工具/);
   assert.match(help, /magpie-agy-byom <命令> \[选项\]/);
 });
 
@@ -116,15 +118,13 @@ test('settings default to Chinese and follow explicit English locale changes, in
   port.valueAsNumber = 3426;
   await save.click();
   assert.equal(notice.dataset.error, 'true');
-  assert.match(notice.textContent, /端口 3426 由 Antigravity BYOM 使用/);
+  assert.match(notice.textContent, /端口 3426 由 magpie-agy-byom 使用/);
   setTheme({ lang: 'en' });
-  assert.match(notice.textContent, /Port 3426 is reserved for Antigravity BYOM/);
+  assert.match(notice.textContent, /Port 3426 is reserved for magpie-agy-byom/);
 });
 
 test('agent keeps its ownership marker through empty catalogs and refills', () => {
   const modelPath = 'customModelsConfig.customModels';
-  assert.equal(agent.id, 'antigravity-byom');
-  assert.equal(agent.name, 'Antigravity BYOM');
   assert.equal(agent.config, '~/.gemini/antigravity/settings.json');
   assert.deepEqual(agent.merge, [modelPath]);
   const expected = { magpieAgyByomConnected: true, [modelPath]: {} };
@@ -564,7 +564,7 @@ test('dry runs, unhealthy endpoints and concurrent edits cannot commit a partial
   const preview = await applyBridge({ ...options, dryRun: true, skipHealthCheck: false });
   assert.equal(preview.applied, false);
   assert.equal(preview.profileUpdated, true);
-  await assert.rejects(applyBridge({ ...options, skipHealthCheck: false }), /Antigravity BYOM did not pass the health check/);
+  await assert.rejects(applyBridge({ ...options, skipHealthCheck: false }), /magpie-agy-byom did not pass the health check/);
   assert.equal(read(paths.profilePath), login);
   assert.ok(!existsSync(paths.bridgeDir));
 

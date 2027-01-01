@@ -1,8 +1,8 @@
 const modelPath = 'customModelsConfig.customModels'
 
 export const agent = {
-  id: 'antigravity-byom',
-  name: 'Antigravity BYOM',
+  id: 'magpie-agy-byom',
+  name: 'magpie-agy-byom',
   config: '~/.gemini/antigravity/settings.json',
   merge: [modelPath],
 }

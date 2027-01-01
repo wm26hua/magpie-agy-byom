@@ -4,7 +4,7 @@ import { loadConfig, DEFAULT_CONFIG, loadMagpiePluginOptions } from '../src/conf
 import { applyBridge, bridgeOrigin, rollbackBridge, runDoctor } from '../src/ops.mjs'
 import { createBridgeServer } from '../src/server.mjs'
 
-const help = `Antigravity BYOM 命令行工具
+const help = `magpie-agy-byom 命令行工具
 
   magpie-agy-byom <命令> [选项]
 
@@ -78,7 +78,7 @@ async function start(config) {
   const shutdown = async () => {
     if (stopping) return
     stopping = true
-    try { await bridge.stop() } catch { reportError(new Error('Antigravity BYOM 本机服务关闭失败。')) }
+    try { await bridge.stop() } catch { reportError(new Error('magpie-agy-byom 本机服务关闭失败。')) }
   }
   process.once('SIGINT', shutdown)
   process.once('SIGTERM', shutdown)

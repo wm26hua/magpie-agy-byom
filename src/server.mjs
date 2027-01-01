@@ -248,7 +248,7 @@ function sendStatusPage(res, bridge, gateway, { cachedModelCount, routeCount }) 
 <html lang="zh-CN"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Antigravity BYOM 运行状态 · Magpie</title>
+<title>magpie-agy-byom 运行状态 · Magpie</title>
 <style>
 :root{color-scheme:light dark;font:100%/1.5 system-ui,sans-serif}
 main{max-width:30rem;margin:10vh auto;padding:1rem}
@@ -258,7 +258,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:.8rem 1rem;font-variant-numer
 dd{margin:0;text-align:right;overflow-wrap:anywhere}
 </style></head><body><main>
 <small>本机服务运行中</small>
-<h1>Antigravity BYOM</h1>
+<h1>magpie-agy-byom</h1>
 <dl>
   <dt>本机服务地址</dt><dd><code>${bridge}</code></dd>
   <dt>Magpie 网关</dt><dd><code>${gateway}</code></dd>

@@ -1,7 +1,7 @@
 {
   "name": "magpie-agy-byom",
   "version": "0.1.0",
-  "description": "Antigravity BYOM 让你在 Google Antigravity 中使用本机 Magpie 网关提供的模型，并保留原生 Gemini 模型。",
+  "description": "magpie-agy-byom 让你在 Google Antigravity 中使用本机 Magpie 网关提供的模型，并保留原生 Gemini 模型。",
   "author": "wm26hua",
   "license": "MIT",
   "repository": {
@@ -24,7 +24,7 @@
     "smoke": "node ./scripts/live-smoke.mjs"
   },
   "magpie": {
-    "name": "Antigravity BYOM",
+    "name": "magpie-agy-byom",
     "summary": {
       "zh": "在 Google Antigravity 的模型选择器中切换 Magpie 网关模型和原生 Gemini 模型，继续使用子智能体和 /swarm。",
       "en": "Switch between models from your local Magpie gateway and native Gemini models in Google Antigravity. Keep using subagents and /swarm."
@@ -33,8 +33,8 @@
     "panels": [
       {
         "slot": "settings",
-        "title": "Antigravity BYOM",
-        "titles": { "zh": "Antigravity BYOM" },
+        "title": "magpie-agy-byom",
+        "titles": { "zh": "magpie-agy-byom" },
         "file": "plugin/ui/settings.html"
       }
     ],
