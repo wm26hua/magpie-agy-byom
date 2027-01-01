@@ -112,12 +112,18 @@ function replace(before, text, mode = before.mode) {
   if (current.text !== before.text || current.mode !== before.mode) {
     throw new Error(`Concurrent edit of ${path.basename(before.file)}. Retry the command.`)
   }
-  if (text === null) return rmSync(before.file, { force: true })
+  if (text === null) {
+    rmSync(before.file, { force: true })
+    return 0o600
+  }
   const tmp = `${before.file}.${randomUUID()}.tmp`
   try {
     writeFileSync(tmp, text, { flag: 'wx', mode: 0o600 })
     chmodSync(tmp, mode)
+    // Windows reports writable files as 0666. Undo must match the actual mode.
+    const appliedMode = process.platform === 'win32' ? lstatSync(tmp).mode & 0o777 : mode
     renameSync(tmp, before.file)
+    return appliedMode
   } finally { rmSync(tmp, { force: true }) }
 }
 
@@ -126,8 +132,8 @@ function commit(changes) {
   try {
     for (const [before, text, mode = before.mode] of changes) {
       if (before.text === text && before.mode === mode) continue
-      replace(before, text, mode)
-      undo.unshift([{ file: before.file, text, mode: text === null ? 0o600 : mode }, before.text, before.mode])
+      const appliedMode = replace(before, text, mode)
+      undo.unshift([{ file: before.file, text, mode: appliedMode }, before.text, before.mode])
     }
   } catch (error) {
     let failed = false

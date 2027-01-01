@@ -65,13 +65,15 @@ Magpie 会[按键展开合并映射](https://github.com/yetone/magpie/blob/v0.1.
 | `GET /healthz` | 返回 HTTP 200 与 `{ "ok": true }`，仅证明本机服务可响应 |
 | `GET /status` | 返回监听地址、端口、运行状态和模型列表统计 |
 | `POST /v1internal:fetchAvailableModels` | 先向 Google 请求原生模型列表。成功后合并 Magpie 模型，Google 返回的错误原样保留 |
-| `POST /v1internal:generateContent`、`streamGenerateContent`、`countTokens` | 原生模型和未匹配的模型保留原请求体并转发到 Google。命中 Magpie 路由时转换为 Gemini API 请求。`countTokens` 响应直接返回 |
+| `POST /v1internal:generateContent`、`streamGenerateContent`、`countTokens` | 原生模型优先。命中 Magpie 路由时转换为 Gemini API 请求，`countTokens` 响应直接返回。明确属于 Magpie 但无法解析的标识在本机返回 HTTP 400。其余请求保留原请求体并转发到 Google |
 | 其他 `/v1internal:*` 和 `/v1internal/…` | 转发到 Google，包括会话、账号及实验配置请求 |
 | `GET /v1beta/models`、`POST /v1beta/models/<id>:<action>` | 直接走 Magpie 的 Gemini API，兼容 `/v1/models` 和 `/models` 入口。JSON 和 SSE 响应无需包裹 |
 
 **Google 方向**默认使用 `https://daily-cloudcode-pa.googleapis.com`。开发者命令行也允许指定受支持的 Google Cloud Code HTTPS 地址或回环测试服务。该方向会保留 Google 认证信息，因此本机模拟测试只能使用虚构数据。本机服务拒绝代理到自身，也不允许两个回环上游共用同一端口，即使主机名不同。服务不会跟随上游重定向。
 
-**Magpie 方向**仅从原请求中复制 `content-type`、`accept` 和 `user-agent` 三个请求头，查询参数只保留 `alt=sse`。授权头、Cookie、API 密钥和 Google 专用请求头不会随请求转发。用户提交的提示词、附件和工具调用数据会发送给所选的模型服务商。
+**Magpie 方向**仅从原请求中复制 `content-type` 和 `accept`，查询参数只保留 `alt=sse`。授权头、Cookie、API 密钥、会话标识头和 Google 专用请求头不会随请求转发。用户提交的提示词、附件和工具调用数据会发送给所选的模型服务商。
+
+两种入口转发到网关时均使用 `User-Agent: antigravity/magpie-agy-byom`，让 Magpie 将请求归到 Antigravity。Magpie v0.1.6571 [匹配网关和本地会话记录](https://github.com/yetone/magpie/blob/v0.1.6571/internal/usage/request_page.go#L2532-L2687)时要求网关会话标识为空。只有用量、成败状态和时间窗口都符合且双方唯一对应，才会隐藏本地行。插件不会改写历史记录。
 
 ## 模型列表合并与槽位分配
 
@@ -88,12 +90,13 @@ Magpie 会[按键展开合并映射](https://github.com/yetone/magpie/blob/v0.1.
 | 未占用的占位符 | `MODEL_PLACEHOLDER_M334` |
 | 网关生成请求 | `/v1beta/models/provider/demo:high:generateContent` |
 
-- 收到原生模型列表后，分配器才会从 `MODEL_PLACEHOLDER_M*` 的 M334–M399、M738–M1650 两段范围内分配空闲槽位。刷新时尽量复用原分配，跳过已占用的标识。槽位耗尽后，剩余变体不再加入选择器。
+- 收到原生模型列表后，分配器才会从 `MODEL_PLACEHOLDER_M*` 的 M334–M399、M738–M1650 两段范围内分配空闲槽位。同一次服务运行期间，分配过的槽位只复用于原模型和推理级别。Google 后续占用同名标识时仍以原生模型为准。槽位耗尽后，剩余变体不再加入选择器。
+- 带 `modelPrefix`（默认 `magpie/`）的标识和本次运行已分配的槽位，在缓存过期后会重新查询 Magpie。若模型已移除或列表获取失败，本机返回 `400 INVALID_ARGUMENT`，不会把请求发给 Google。未分配的槽位和无法匹配的普通短名称仍走 Google。
 - 默认推理级别优先采用网关声明且受支持的值，其次选择 `high`，最后回退到首个支持的级别。`xhigh`、`max` 和 `ultra` 在选择器里均映射到级别 4，实际路由仍用后缀区分。短名称冲突时，模型地址改用唯一的选择器键。
 
 ## 生成请求与流式响应
 
-[协议转换模块](./src/protocol.mjs)取出 Cloud Code 外层对象中的 `request`，保留工具声明、思考签名和显式推理配置。显式预算（包括零）优先于路由默认值。插件只传递工具调用数据，不执行工具。
+[协议转换模块](./src/protocol.mjs)从 Cloud Code 请求中只取 `contents`、`systemInstruction`、`tools`、`toolConfig`、`safetySettings`、`generationConfig` 和 `cachedContent`，过滤 `sessionId`、`labels` 等元数据。工具参数中以字符串表示的条目数、长度和属性数限制会转成安全的非负整数。`model` 消息中的 `functionResponse` 按原顺序拆到 `user` 消息，保留思考标记和签名。显式推理预算（包括零）优先于路由默认值。插件只传递工具调用数据，不执行工具。
 
 - **普通生成**将成功的 Gemini JSON 放入一层 `response`，Google 格式的错误保留在顶层。
 - **流式生成**按完整的服务器发送事件（SSE）逐条封装并立即转发。解析器支持跨分片的 UTF-8 字符、多行 `data:`、LF 和 CRLF 换行。错误事件保留顶层 `error`，忽略 `[DONE]`，结束时也不追加该标记。管道处理背压，客户端断开时取消上游读取。
@@ -168,7 +171,7 @@ node ./scripts/live-smoke.mjs --skip-live-gen
 node ./bin/magpie-agy-byom.mjs doctor --json
 ```
 
-[自动化测试](./test/)覆盖回环路由、模型标识、宿主退出和临时用户目录中的配置恢复。Windows 测试使用模拟注册表和进程执行器。[冒烟测试](./scripts/live-smoke.mjs)使用模拟的 Google 服务和真实的 Magpie 网关。`--skip-live-gen` 只读取网关模型列表，省略该选项将发起三次真实生成请求，可能消耗配额。模型选择器的实际显示效果需要登录 Antigravity 桌面客户端验证。
+[持续集成](./.github/workflows/ci.yml)在向 `main` 推送或提交拉取请求时，使用 Node.js 22 在 Linux、macOS 和 Windows 上运行 `npm test`。[自动化测试](./test/)覆盖回环路由、模型标识、宿主退出和临时用户目录中的配置恢复。Windows 测试使用模拟注册表和进程执行器。[冒烟测试](./scripts/live-smoke.mjs)使用模拟的 Google 服务和真实的 Magpie 网关。`--skip-live-gen` 只读取网关模型列表，省略该选项将发起三次真实生成请求，可能消耗配额。模型选择器的实际显示效果需要登录 Antigravity 桌面客户端验证。
 
 ## 致谢与参考项目
 

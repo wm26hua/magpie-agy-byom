@@ -141,6 +141,7 @@ export class ModelCatalog {
   #aliases = new Map();
   #routes = new Map();
   #native = null;
+  #slotOwners = new Map();
 
   constructor({ magpieUrl, modelPrefix = 'magpie/', cacheTtlMs = 15_000, fetchImpl = fetch, timeoutMs = 5000 } = {}) {
     this.magpieUrl = magpieUrl;
@@ -185,25 +186,29 @@ export class ModelCatalog {
       for (const effort of ordered) {
         const catalogKey = base + (effort ? `-${effort}` : '');
         used.add(normalizeIdentifier(catalogKey));
-        const prior = this.#routes.get(catalogKey)?.placeholder;
-        const placeholder = prior && !used.has(prior) ? prior : null;
-        if (placeholder) used.add(placeholder);
         const displayName = model.displayName + (effort ? ` (${LABEL[effort]})` : '');
-        routes.set(catalogKey, { magpieModelId: model.id, effort, catalogKey, placeholder, displayName });
+        routes.set(catalogKey, { magpieModelId: model.id, effort, catalogKey, placeholder: null, displayName });
       }
     }
 
-    // Preserve assigned slots across reordered catalogs. A cold start cannot safely claim
-    // any placeholder until we have seen the native catalog for this session.
+    // Keep retired slots reserved for their original model and effort. A client may
+    // keep sending an old slot after the picker changes. Native IDs always win.
+    const previous = new Map();
+    for (const [slot, owner] of this.#slotOwners) {
+      if (!used.has(slot)) previous.set(owner, slot);
+      used.add(slot);
+    }
     const slots = availableSlots(used);
     const aliases = new Map();
     for (const [key, route] of routes) {
       if (this.#native) {
-        route.placeholder ??= slots.next().value;
+        const owner = JSON.stringify([route.magpieModelId, route.effort]);
+        route.placeholder = previous.get(owner) ?? slots.next().value;
         if (!route.placeholder) {
           routes.delete(key);
           continue;
         }
+        this.#slotOwners.set(route.placeholder, owner);
         aliases.set(route.placeholder, route);
       }
       const { magpieModelId: id, effort } = route;
@@ -211,7 +216,9 @@ export class ModelCatalog {
       aliases.set(normalizeIdentifier(key), route);
       if (!aliases.has(group)) aliases.set(group, route);
       const raw = normalizeIdentifier(id);
-      if (!aliases.has(raw) && (this.#native || !/^MODEL_PLACEHOLDER_M\d+$/.test(raw))) aliases.set(raw, route);
+      if (!aliases.has(raw) && !this.#slotOwners.has(raw) && (this.#native || !/^MODEL_PLACEHOLDER_M\d+$/.test(raw))) {
+        aliases.set(raw, route);
+      }
       const wire = normalizeIdentifier(wireName(id, effort));
       if (effort && !rawIds.has(wire)) aliases.set(wire, route);
       Object.freeze(route);
@@ -263,9 +270,15 @@ export class ModelCatalog {
     return this.#aliases.get(key) ?? null;
   }
 
+  ownsIdentifier(identifier) {
+    if (typeof identifier !== 'string') return false;
+    const key = normalizeIdentifier(identifier);
+    return !this.#native?.has(key) && (key.startsWith(this.modelPrefix) || this.#slotOwners.has(key));
+  }
+
   async ensureAndResolve(identifier) {
     if (typeof identifier !== 'string' || !identifier || this.#native?.has(normalizeIdentifier(identifier))) return null;
-    if (!this.#models) {
+    if (!this.#models || this.ownsIdentifier(identifier)) {
       try {
         await this.getMagpieModels();
       } catch {

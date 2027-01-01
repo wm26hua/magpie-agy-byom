@@ -110,18 +110,20 @@ test('missing Magpie CLI and malformed or unset options fall back to defaults', 
   }
 });
 
-test('Magpie headers use an allowlist, official headers retain client identity', () => {
-  const safe = { 'content-type': 'application/json', accept: 'text/event-stream', 'user-agent': 'test' };
+test('Magpie identifies Antigravity without a session header, official requests retain client identity', () => {
+  const safe = { 'content-type': 'application/json', accept: 'text/event-stream' };
+  const gateway = { ...safe, 'user-agent': 'antigravity/magpie-agy-byom' };
   const client = {
     authorization: 'fixture-only', cookie: 'test=fixture', 'x-goog-api-key': 'fixture-only',
     'x-goog-user-project': 'test-project', 'x-client-data': 'test-client',
+    'user-agent': 'google-genai-sdk/1.0', 'x-magpie-session': 'fixture-session', 'x-magpie-agent': 'other',
   };
   const incoming = {
     ...safe, ...client, host: 'example.test', connection: 'keep-alive',
     'content-length': '42', 'transfer-encoding': 'chunked',
   };
-  assert.deepEqual(buildMagpieHeaders(incoming), safe);
-  assert.deepEqual(buildMagpieHeaders({ ...safe, Authorization: 'fixture-only', 'X-Goog-Other': 'test' }), safe);
+  assert.deepEqual(buildMagpieHeaders(incoming), gateway);
+  assert.deepEqual(buildMagpieHeaders({ ...safe, Authorization: 'fixture-only', 'X-Goog-Other': 'test' }), gateway);
   assert.deepEqual(buildOfficialHeaders(incoming), { ...safe, ...client });
 });
 
@@ -175,6 +177,71 @@ test('unwrap keeps multi-turn thought and tool parts intact, without envelope me
   assert.deepEqual({ ...result, generationConfig }, request);
   result.contents[1].parts[1].functionCall.args.value = 9;
   assert.deepEqual(envelope, original);
+});
+
+test('unwrap accepts only Gemini fields from raw and wrapped requests', () => {
+  const gemini = {
+    contents: [], systemInstruction: { parts: [] }, tools: [], toolConfig: {}, safetySettings: [],
+    generationConfig: { temperature: 0 }, cachedContent: 'cachedContents/example',
+  };
+  const request = {
+    ...gemini, model: id, sessionId: 'private', labels: { app: 'fixture' }, project: 'test',
+    userAgent: 'client', requestId: 'example', unknown: {},
+  };
+  for (const input of [request, { request }]) assert.deepEqual(unwrapV1InternalRequest(input), gemini);
+});
+
+test('unwrap converts safe nonnegative schema counts recursively without changing literal data', () => {
+  const parameters = {
+    type: 'OBJECT', minProperties: '0', maxProperties: '8',
+    properties: {
+      values: { type: 'ARRAY', minItems: '1', maxItems: '2', items: {
+        anyOf: [{ type: 'STRING', minLength: '3', maxLength: '4' }, { type: 'NUMBER', minimum: '5' }],
+      } },
+      invalid: { minItems: '-1', maxItems: '1.5', minLength: '', maxLength: '9007199254740992',
+        minProperties: '3e2', maxProperties: 12 },
+    },
+    default: { minItems: '6' }, example: { minLength: '1' },
+  };
+  const request = { tools: [{ googleSearch: {} }, { functionDeclarations: [{ name: 'lookup', parameters }] }] };
+  const before = structuredClone(request);
+  const result = unwrapV1InternalRequest({ request });
+  assert.deepEqual(result.tools[1].functionDeclarations[0].parameters, {
+    ...parameters, minProperties: 0, maxProperties: 8,
+    properties: {
+      ...parameters.properties,
+      values: { type: 'ARRAY', minItems: 1, maxItems: 2, items: {
+        anyOf: [{ type: 'STRING', minLength: 3, maxLength: 4 }, { type: 'NUMBER', minimum: '5' }],
+      } },
+    },
+  });
+  assert.deepEqual(request, before);
+});
+
+test('model turns split at each tool response run without moving thoughts, signatures or explicit budgets', () => {
+  const thought = { text: 'Checking', thought: true, thoughtSignature: 'sig1' };
+  const call = { functionCall: { name: 'lookup', args: {} }, thoughtSignature: 'sig2' };
+  const first = { functionResponse: { name: 'lookup', response: { result: 'a' } } };
+  const second = { functionResponse: { name: 'lookup', response: { result: 'b' } } };
+  const text = { text: 'Continue' };
+  const contents = [
+    { role: 'model', parts: [thought, call, first, second, text, first] },
+    { role: 'user', parts: [text, second] },
+    { role: 'model', parts: [second] },
+  ];
+  for (const thinkingBudget of [0, 512]) {
+    const request = { contents, generationConfig: { thinkingConfig: { thinkingBudget } } };
+    const before = structuredClone(request);
+    const result = unwrapV1InternalRequest({ request }, { effort: 'high' });
+    assert.deepEqual(result.contents, [
+      { role: 'model', parts: [thought, call] }, { role: 'user', parts: [first, second] },
+      { role: 'model', parts: [text] }, { role: 'user', parts: [first] },
+      contents[1], { role: 'user', parts: [second] },
+    ]);
+    assert.equal(result.generationConfig.thinkingConfig.thinkingBudget, thinkingBudget);
+    assert.equal(result.generationConfig.thinkingConfig.thinkingLevel, undefined);
+    assert.deepEqual(request, before);
+  }
 });
 
 test('raw Gemini config is preserved and Gemini JSON is wrapped once', () => {
@@ -292,6 +359,38 @@ test('refresh preserves existing placeholder assignments when the model list is 
   assert.deepEqual(refreshed.models, original.models);
   const slot = original.models[`magpie/${id}-high`].model;
   assert.equal(catalog.resolveModel(slot).magpieModelId, id);
+});
+
+test('ownership follows the configured prefix and prior slots, with native aliases taking precedence', async () => {
+  let rows = [{ id }];
+  const catalog = new ModelCatalog({ magpieUrl, modelPrefix: 'custom/', cacheTtlMs: 0, fetchImpl: async () => {
+    if (!rows) throw new Error('offline');
+    return Response.json({ data: rows });
+  } });
+  const key = `custom/${id}`;
+  assert.equal(catalog.ownsIdentifier('gemini-api://models/custom/missing'), true);
+  assert.equal(catalog.ownsIdentifier('magpie/missing'), false);
+  assert.equal(catalog.ownsIdentifier('MODEL_PLACEHOLDER_M334'), false);
+  const original = await catalog.mergeAvailableModels({ models: {} });
+  const slot = original.models[key].model;
+  rows = null;
+  for (const alias of [key, slot]) {
+    assert.equal(catalog.ownsIdentifier(alias), true);
+    assert.equal(await catalog.ensureAndResolve(alias), null);
+  }
+  rows = [{ id: 'replacement' }];
+  const updated = await catalog.mergeAvailableModels({ models: {} });
+  assert.notEqual(updated.models['custom/replacement'].model, slot);
+  assert.equal(catalog.resolveModel(slot), null);
+  assert.equal(catalog.ownsIdentifier(slot), true);
+  rows = [{ id }];
+  const restored = await catalog.mergeAvailableModels({ models: {} });
+  assert.equal(restored.models[key].model, slot);
+  await catalog.mergeAvailableModels({ models: { google: { model: slot, modelUrl: `gemini-api://${key}` } } });
+  for (const alias of [key, `models/${key}`, slot]) {
+    assert.equal(catalog.ownsIdentifier(alias), false);
+    assert.equal(await catalog.ensureAndResolve(alias), null);
+  }
 });
 
 test('picker refresh follows Magpie renames while preserving auto and group route IDs', async () => {

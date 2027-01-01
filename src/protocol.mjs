@@ -1,7 +1,11 @@
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
-const MAGPIE_HEADERS = new Set(['content-type', 'accept', 'user-agent']);
+const MAGPIE_HEADERS = new Set(['content-type', 'accept']);
+const GEMINI_FIELDS = new Set([
+  'contents', 'systemInstruction', 'tools', 'toolConfig', 'safetySettings', 'generationConfig', 'cachedContent',
+]);
+const SCHEMA_COUNTS = ['minItems', 'maxItems', 'minLength', 'maxLength', 'minProperties', 'maxProperties'];
 const HOP_HEADERS = [
   'host', 'connection', 'content-length', 'transfer-encoding', 'keep-alive', 'upgrade',
   'proxy-connection', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer',
@@ -10,7 +14,9 @@ const HOP_HEADERS = [
 
 export function buildMagpieHeaders(incomingHeaders = {}) {
   const headers = new Headers(incomingHeaders);
-  return Object.fromEntries([...headers].filter(([name]) => MAGPIE_HEADERS.has(name)));
+  // Magpie pairs Antigravity gateway usage with local sessions by agent and an empty session ID.
+  const allowed = Object.fromEntries([...headers].filter(([name]) => MAGPIE_HEADERS.has(name)));
+  return { ...allowed, 'user-agent': 'antigravity/magpie-agy-byom' };
 }
 
 export function buildOfficialHeaders(incomingHeaders = {}) {
@@ -33,9 +39,47 @@ export function buildMagpieGeneratePath(magpieModelId, effort, action) {
   return `/v1beta/models/${id}${level}:${action}`;
 }
 
+function normalizeSchema(schema) {
+  if (!schema || typeof schema !== 'object') return;
+  for (const key of SCHEMA_COUNTS) {
+    const value = schema[key];
+    if (typeof value === 'string' && /^\d+$/.test(value) && Number.isSafeInteger(Number(value))) {
+      schema[key] = Number(value);
+    }
+  }
+  // Only visit subschemas. Literal examples and defaults may use the same keys.
+  for (const key of ['items', 'additionalProperties', 'not']) normalizeSchema(schema[key]);
+  for (const key of ['properties', 'defs', '$defs', 'anyOf', 'oneOf', 'allOf', 'prefixItems']) {
+    for (const child of Object.values(schema[key] ?? {})) normalizeSchema(child);
+  }
+}
+
+function splitToolResponses(turn) {
+  if (turn?.role !== 'model' || !Array.isArray(turn.parts) || !turn.parts.length) return [turn];
+  const turns = [];
+  let current;
+  for (const part of turn.parts) {
+    const role = part?.functionResponse != null ? 'user' : 'model';
+    if (current?.role !== role) {
+      current = { ...turn, role, parts: [] };
+      turns.push(current);
+    }
+    current.parts.push(part);
+  }
+  return turns;
+}
+
 export function unwrapV1InternalRequest(envelope, { effort } = {}) {
-  const body = structuredClone(Object.hasOwn(envelope, 'request') ? envelope.request : envelope);
-  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new TypeError('Invalid Gemini request');
+  const request = Object.hasOwn(envelope, 'request') ? envelope.request : envelope;
+  if (!request || typeof request !== 'object' || Array.isArray(request)) throw new TypeError('Invalid Gemini request');
+  const body = structuredClone(Object.fromEntries(Object.entries(request).filter(([key]) => GEMINI_FIELDS.has(key))));
+  if (Array.isArray(body.contents)) body.contents = body.contents.flatMap(splitToolResponses);
+  if (Array.isArray(body.tools)) {
+    for (const tool of body.tools) {
+      if (!Array.isArray(tool?.functionDeclarations)) continue;
+      for (const declaration of tool.functionDeclarations) normalizeSchema(declaration?.parameters);
+    }
+  }
   const thinking = body.generationConfig?.thinkingConfig;
   // Explicit Gemini budgets (including zero) and levels take precedence over a route default.
   const level = thinking?.thinkingLevel || (thinking?.thinkingBudget == null ? effort : undefined);

@@ -16,7 +16,7 @@ const googleHeaders = {
   authorization: 'fixture-auth', cookie: 'session=fixture-cookie',
   'x-goog-api-key': 'fixture-key', 'x-goog-user-project': 'fixture-project',
   'x-goog-api-client': 'fixture-client', 'x-client-data': 'fixture-extra',
-  'x-bridge-local': 'fixture-private',
+  'x-bridge-local': 'fixture-private', 'user-agent': 'google-genai-sdk/1.0',
 };
 const prompt = { contents: [{ role: 'user', parts: [{ text: 'Look up a value.' }] }] };
 const thought = { text: 'Checking ✓', thought: true, thoughtSignature: 'c2ln' };
@@ -46,11 +46,14 @@ async function mock(t, respond) {
   return { url: `http://127.0.0.1:${server.address().port}`, requests };
 }
 
-async function fixture(t, { catalogStatus = 200, officialStatus = 200, generate, stream } = {}) {
+async function fixture(t, {
+  catalogStatus = 200, officialStatus = 200, generate, stream, catalogCacheTtlMs, officialModels = native,
+  data = [{ id, display_name: 'Demo', reasoning_levels: ['low', 'high', 'max'] }],
+} = {}) {
   const official = await mock(t, ({ url }, res) => {
     res.setHeader('x-test-origin', 'official');
     res.statusCode = officialStatus;
-    if (url === '/v1internal:fetchAvailableModels' && officialStatus === 200) return res.end(JSON.stringify(native));
+    if (url === '/v1internal:fetchAvailableModels' && officialStatus === 200) return res.end(JSON.stringify(officialModels));
     if (url.includes(':streamGenerateContent')) {
       res.setHeader('content-type', 'text/event-stream');
       return res.end(officialStream);
@@ -60,7 +63,6 @@ async function fixture(t, { catalogStatus = 200, officialStatus = 200, generate,
   const magpie = await mock(t, ({ url, method }, res) => {
     if (method === 'GET' && ['/v1/models', '/v1beta/models'].includes(url)) {
       res.statusCode = catalogStatus;
-      const data = [{ id, display_name: 'Demo', reasoning_levels: ['low', 'high', 'max'] }];
       return res.end(JSON.stringify(catalogStatus === 200 ? { data } : { error: 'offline' }));
     }
     if (url.includes(':streamGenerateContent')) {
@@ -72,7 +74,7 @@ async function fixture(t, { catalogStatus = 200, officialStatus = 200, generate,
     if (generate) return generate(res);
     res.end(JSON.stringify(answer));
   });
-  const bridge = createBridgeServer({ host: '127.0.0.1', port: 0, officialUrl: official.url, magpieUrl: magpie.url });
+  const bridge = createBridgeServer({ host: '127.0.0.1', port: 0, officialUrl: official.url, magpieUrl: magpie.url, catalogCacheTtlMs });
   await bridge.start();
   t.after(() => bridge.stop());
   const base = bridge.getAddress().url;
@@ -85,7 +87,9 @@ async function fixture(t, { catalogStatus = 200, officialStatus = 200, generate,
 }
 
 function assertClean(requests) {
-  for (const { headers, url } of requests) {
+  for (const { headers, url, method } of requests) {
+    if (method === 'POST') assert.equal(headers['user-agent'], 'antigravity/magpie-agy-byom');
+    assert.equal(headers['x-magpie-session'], undefined);
     for (const name of Object.keys(headers)) {
       assert.doesNotMatch(name, /^(authorization$|cookie$|x-goog-|x-client-data$)/i);
     }
@@ -160,6 +164,60 @@ test('native generation passes envelopes and official JSON or SSE through byte-f
   assert.equal(magpie.filter(r => r.method === 'POST').length, 0);
 });
 
+async function assertUnavailable(response) {
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), {
+    error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Unknown or unavailable Magpie model' },
+  });
+}
+
+for (const catalogStatus of [200, 503]) {
+  test(`unknown Magpie IDs stay local for all three actions with catalog status ${catalogStatus}`, async t => {
+    const { request, magpie, official } = await fixture(t, { catalogStatus });
+    const missing = 'magpie/removed';
+    await assertUnavailable(await request('/v1internal:generateContent', { model: missing, request: prompt }));
+    await assertUnavailable(await request('/v1internal:streamGenerateContent?alt=sse', {
+      request: { model: `models/${missing}`, ...prompt },
+    }));
+    const count = { generateContentRequest: { model: `gemini-api://models/${missing}`, ...prompt } };
+    await assertUnavailable(await request('/v1internal:countTokens', { request: count }));
+    await assertUnavailable(await request('/v1internal:countTokens', count));
+    assert.equal(official.length, 0);
+    assert.ok(magpie.every(r => r.method === 'GET'));
+  });
+}
+
+test('expired Magpie keys and placeholders cannot send a prompt to Google or a replacement model', async t => {
+  const data = [{ id }];
+  const { request, official, magpie } = await fixture(t, { data, catalogCacheTtlMs: 0 });
+  const { models } = await (await request('/v1internal:fetchAvailableModels', {})).json();
+  const key = `magpie/${id}`;
+  const slot = models[key].model;
+  data[0] = { id: 'replacement' };
+  for (const action of ['generateContent', 'streamGenerateContent', 'countTokens']) {
+    for (const model of [slot, key]) {
+      await assertUnavailable(await request(`/v1internal:${action}`, { model, request: prompt }));
+    }
+  }
+  assert.deepEqual(official.map(r => r.url), ['/v1internal:fetchAvailableModels']);
+  assert.ok(magpie.every(r => r.method === 'GET'));
+});
+
+test('native prefix collisions and unassigned slots preserve the original Google request', async t => {
+  const nativeSlot = 'MODEL_PLACEHOLDER_M334';
+  const officialModels = { models: { [highKey]: { model: nativeSlot } } };
+  const { request, official, magpie } = await fixture(t, { officialModels });
+  await (await request('/v1internal:fetchAvailableModels', {})).json();
+  for (const model of [highKey, `models/${highKey}`, nativeSlot, 'MODEL_PLACEHOLDER_M1650', 'gemini-new']) {
+    const body = JSON.stringify({ model, sessionId: 'fixture', request: prompt }, null, 2);
+    const response = await request('/v1internal:generateContent', body);
+    assert.equal(await response.text(), officialBody);
+    assert.equal(official.at(-1).body, body);
+    assert.equal(official.at(-1).headers['user-agent'], googleHeaders['user-agent']);
+  }
+  assert.ok(magpie.every(r => r.method === 'GET'));
+});
+
 test('catalog key and placeholder both unwrap to the same isolated Magpie request', async t => {
   const { request, magpie, official } = await fixture(t);
   const { models } = await (await request('/v1internal:fetchAvailableModels', {})).json();
@@ -177,6 +235,25 @@ test('catalog key and placeholder both unwrap to the same isolated Magpie reques
     assert.equal(generationConfig.thinkingConfig.includeThoughts, true);
   }
   assert.equal(official.length, 1);
+  assertClean(magpie);
+});
+
+test('Magpie receives normalized Gemini turns and schema counts without Cloud Code metadata', async t => {
+  const { request, magpie, official } = await fixture(t);
+  const result = { functionResponse: { id: 'c1', name: 'lookup', response: { value: 3 } } };
+  const generationConfig = { thinkingConfig: { thinkingBudget: 0 } };
+  const body = {
+    sessionId: 'private', labels: { app: 'test' }, generationConfig,
+    contents: [{ role: 'model', parts: [thought, call, result] }],
+    tools: [{ functionDeclarations: [{ name: 'lookup', parameters: { minProperties: '1' } }] }],
+  };
+  const response = await request('/v1internal:generateContent', { model: highKey, request: body });
+  assert.equal(response.status, 200);
+  assert.deepEqual(JSON.parse(magpie.at(-1).body), {
+    generationConfig, contents: [{ role: 'model', parts: [thought, call] }, { role: 'user', parts: [result] }],
+    tools: [{ functionDeclarations: [{ name: 'lookup', parameters: { minProperties: 1 } }] }],
+  });
+  assert.equal(official.length, 0);
   assertClean(magpie);
 });
 
@@ -250,13 +327,15 @@ test('direct Gemini generation, SSE and token counting stay raw and omit Google 
 
 test('internal token counting accepts nested model IDs and returns the raw token count', async t => {
   const { request, magpie, official } = await fixture(t);
-  const body = { model: `models/${id}@high`, ...prompt };
-  const response = await request('/v1internal:countTokens', { project: 'fixture-project', request: body });
-  assert.deepEqual(await response.json(), { totalTokens: 7 });
-  const sent = magpie.at(-1);
-  assert.equal(sent.url, `/v1beta/models/${id}:high:countTokens`);
-  assert.deepEqual(JSON.parse(sent.body).contents, body.contents);
-  assert.equal(JSON.parse(sent.body).project, undefined);
+  const body = { model: `models/${id}@high`, sessionId: 'private', ...prompt };
+  const nested = { generateContentRequest: body };
+  for (const data of [{ project: 'fixture-project', request: body }, { request: nested }, nested]) {
+    const response = await request('/v1internal:countTokens', data);
+    assert.deepEqual(await response.json(), { totalTokens: 7 });
+    const sent = magpie.at(-1);
+    assert.equal(sent.url, `/v1beta/models/${id}:high:countTokens`);
+    assert.deepEqual(JSON.parse(sent.body), prompt);
+  }
   assert.equal(official.length, 0);
   assertClean(magpie);
 });

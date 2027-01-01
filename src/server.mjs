@@ -167,14 +167,22 @@ export function createBridgeServer(options = {}) {
     const envelope = await readEnvelope(req, res);
     if (!envelope) return;
     const { json, bytes } = envelope;
-    const identifier = json.model ?? json.request?.model ?? json.request?.generateContentRequest?.model;
+    const nested = (json.request ?? json).generateContentRequest;
+    const identifier = json.model ?? json.request?.model ?? nested?.model;
     const route = await catalog.ensureAndResolve(identifier);
-    if (!route) return relay(await official(bytes), res, signal);
+    if (!route) {
+      if (catalog.ownsIdentifier(identifier)) {
+        return fail(res, 400, 'Unknown or unavailable Magpie model', 'INVALID_ARGUMENT');
+      }
+      return relay(await official(bytes), res, signal);
+    }
 
     const target = buildMagpieGeneratePath(route.magpieModelId, route.effort, action);
     let body;
     try {
-      body = unwrapV1InternalRequest(json, action === 'countTokens' ? {} : route);
+      body = action === 'countTokens'
+        ? unwrapV1InternalRequest(nested ?? json)
+        : unwrapV1InternalRequest(json, route);
     } catch {
       return fail(res, 400, 'Invalid Gemini request', 'INVALID_ARGUMENT');
     }
