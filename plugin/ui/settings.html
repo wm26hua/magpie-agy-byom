@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Antigravity Bridge</title>
+  <link rel="stylesheet" href="settings.css">
+  <script src="_magpie/bridge.js"></script>
+  <script src="settings.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h2 data-zh="本地桥接服务">Local bridge</h2>
+        <p data-zh="启用插件后，桥接服务随 Magpie 启动。请在智能体中连接 Antigravity Bridge。">The bridge runs with Magpie while this plugin is enabled. Connect Antigravity Bridge in Agents.</p>
+      </div>
+      <button id="copyStatus" type="button" data-copy="http://127.0.0.1:3426/" disabled>
+        <code>127.0.0.1:3426</code>
+        <span data-zh="复制只读状态页地址">Copy read-only status URL</span>
+      </button>
+    </header>
+    <p id="clipboard" role="status"></p>
+    <fieldset id="fields" disabled>
+      <legend data-zh="桥接设置">Bridge settings</legend>
+      <label>
+        <span><b data-zh="Magpie 网关端口">Magpie gateway port</b><small data-zh="仅限本机端口，范围为 1024 至 65535。桥接服务已占用 3426。">Use a local port from 1024 to 65535. Port 3426 is reserved for the bridge.</small></span>
+        <span class="control"><input id="gatewayPort" type="number" min="1024" max="65535" step="1" required value="3425" inputmode="numeric"></span>
+      </label>
+      <label>
+        <span><b data-zh="请求超时">Request timeout</b><small data-zh="单次请求（含流式响应）的时间上限，范围为 5 秒至 10 分钟。">Allow 5 seconds to 10 minutes per request, including streaming.</small></span>
+        <span class="control"><input id="requestTimeoutMs" type="number" min="5000" max="600000" step="1" required value="120000" inputmode="numeric">ms</span>
+      </label>
+      <label>
+        <span><b data-zh="模型列表缓存时间">Model catalog cache</b><small data-zh="缓存 1 秒至 5 分钟，过期后在下次查询时刷新。">Reuse the model list for 1 second to 5 minutes, then refresh on the next request.</small></span>
+        <span class="control"><input id="catalogCacheTtlMs" type="number" min="1000" max="300000" step="1" required value="15000" inputmode="numeric">ms</span>
+      </label>
+      <label class="hook">
+        <span>
+          <b data-zh="自动配置 Antigravity 环境">Auto-configure Antigravity environment</b>
+          <small data-zh="Linux 和 macOS 使用登录钩子，Windows 设置当前用户的环境变量。取消勾选并保存后，插件会在重新加载时自动移除钩子或恢复托管的变量，无需运行命令。">Linux and macOS use a login hook. Windows sets user environment variables. Uncheck and save to remove the hook or restore managed variables automatically on reload. No terminal required.</small>
+        </span>
+        <input id="autoConfigureShellHook" type="checkbox" checked>
+      </label>
+      <div class="actions">
+        <button id="save" type="button" data-zh="保存设置">Save settings</button>
+        <button id="defaults" type="button" data-zh="恢复默认值">Restore defaults</button>
+      </div>
+    </fieldset>
+    <p id="notice" role="status" data-zh="正在读取设置…">Loading settings…</p>
+  </main>
+</body>
+</html>
