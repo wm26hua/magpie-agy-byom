@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto'
 import { DEFAULT_CONFIG, loadConfig } from './config.mjs'
 import * as ops from './ops.mjs'
 import { createBridgeServer } from './server.mjs'
@@ -7,48 +6,40 @@ import { createBridgeServer } from './server.mjs'
 const hosts = new WeakMap()
 
 export function startHostRuntime({
-  options = {}, proc = process, stdin = proc.stdin, port = DEFAULT_CONFIG.port,
+  proc = process, stdin = proc.stdin, port = DEFAULT_CONFIG.port,
   homeDir, env = process.env, opsModule = ops, platform = process.platform,
-  execFileImpl, execFileSyncImpl, spawnImpl,
+  execFileImpl, spawnImpl,
 } = {}) {
   if (hosts.has(proc)) return hosts.get(proc)
 
-  // Only the test harness can override the listener. Plugin options never select
-  // a bind address or a destination for credential-bearing Google requests.
+  // Only the test harness can override the listener; the plugin takes no options.
   const config = loadConfig({ homeDir, port }, {
-    MAGPIE_AGY_BYOM_DRAIN_TIMEOUT_MS: env.MAGPIE_AGY_BYOM_DRAIN_TIMEOUT_MS,
     MAGPIE_AGY_BYOM_GO_HELPER: env.MAGPIE_AGY_BYOM_GO_HELPER,
     MAGPIE_AGY_BYOM_NO_DOWNLOAD: env.MAGPIE_AGY_BYOM_NO_DOWNLOAD,
-  }, options)
-  const bridge = createBridgeServer({ ...config, env, spawnImpl })
+  })
+  const bridge = createBridgeServer({
+    ...config, homeDir, env, spawnImpl, autoDownload: !config.noDownload,
+  })
   const events = [[stdin, 'end'], [stdin, 'close'], [proc, 'SIGTERM'], [proc, 'SIGINT']]
-  const windows = platform === 'win32'
-  const instanceId = windows ? randomUUID() : undefined
-  const setup = windows ? new AbortController() : undefined
-  if (windows) events.push([proc, 'exit'])
-  let bound = false
   let stopping
+  let configuredWindowsEnv = false
   let timer
   let delay = 25
-  // Magpie v0.1.6571 may drain pending host calls for up to ten minutes.
-  const deadline = Date.now() + 601_000
+  // A reloading host can wait briefly for the retiring host to release the port.
+  const deadline = Date.now() + 5000
 
   function stop() {
     if (stopping) return stopping
     clearTimeout(timer)
     for (const [source, event] of events) source?.off(event, stop)
-    // On Windows, finish restoring this instance's values while we still own
-    // the port. A new host may be waiting to bind and claim its own values.
-    if (windows && bound) {
-      setup.abort()
-      try {
-        opsModule.cleanupWindowsEnvSync({ homeDir, platform, instanceId, execFileSyncImpl })
-      } catch {
-        console.warn('magpie-agy-byom could not restore the Windows environment. Retry rollback.')
-      }
-    }
     hosts.delete(proc)
-    stopping = bridge.stop().catch(() => console.warn('magpie-agy-byom could not close its listener.'))
+    stopping = bridge.stop()
+      .catch(() => console.warn('magpie-agy-byom could not close its listener.'))
+      .then(() => {
+        if (platform !== 'win32' || !configuredWindowsEnv) return
+        configuredWindowsEnv = false
+        return Promise.resolve(opsModule.disableEnv({ homeDir, env, platform, execFileImpl })).catch(() => {})
+      })
     return stopping
   }
 
@@ -59,10 +50,9 @@ export function startHostRuntime({
     } catch (error) {
       if (stopping) return
       if (error.code === 'EADDRINUSE' && Date.now() < deadline) {
-        // Return control to Magpie promptly while the retiring host frees the port.
         timer = setTimeout(bind, delay)
         timer.unref?.()
-        delay = Math.min(1000, delay * 2)
+        delay = Math.min(500, delay * 2)
         return
       }
       console.warn(`magpie-agy-byom could not listen on ${config.host}:${port}.`)
@@ -70,15 +60,20 @@ export function startHostRuntime({
     }
     // stdin can close while the initial listen call is still pending.
     if (stopping) return stopping
-    bound = true
     try {
-      await opsModule.syncShellHookPreference({
-        shellMode: config.shellMode,
-        homeDir, env, platform, host: config.host, port: address.port, skipHealthCheck: true,
-        ...(windows && { instanceId, execFileImpl, execFileSyncImpl, signal: setup.signal }),
+      await opsModule.enableEnv({
+        host: config.host, port: address.port, homeDir, env, platform, execFileImpl,
       })
+      if (platform === 'win32') {
+        configuredWindowsEnv = true
+        if (stopping) {
+          configuredWindowsEnv = false
+          try {
+            await opsModule.disableEnv({ homeDir, env, platform, execFileImpl })
+          } catch {}
+        }
+      }
     } catch {
-      // Never print profile contents, settings or a filesystem error to Magpie's RPC stream.
       if (!stopping) console.warn('magpie-agy-byom is running, but could not configure the environment.')
     }
   }

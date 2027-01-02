@@ -1,9 +1,11 @@
-import { createHash } from 'node:crypto';
-import { baseUrl } from './config.mjs';
-import { privateFileStat, readPrivateJson, savePrivateJson } from './signatures.mjs';
+import { readFileSync } from 'node:fs';
+import { normalizeGatewayUrl } from '../plugin/agent.js';
 
 const LEVEL = { low: 1, medium: 2, high: 3, xhigh: 4, max: 4, ultra: 4 };
 const LABEL = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh', max: 'Max', ultra: 'Ultra' };
+const SLOT_IDS = [[334, 399], [738, 1650]].flatMap(([first, last]) =>
+  Array.from({ length: last - first + 1 }, (_, i) => `MODEL_PLACEHOLDER_M${first + i}`));
+const URI_SCHEME = /^[a-z][a-z\d+.-]*:\/\//i;
 
 function tokenLimit(value, fallback) {
   const limit = typeof value === 'string' ? Number(value) : value;
@@ -44,77 +46,6 @@ function normalizeModels(rows) {
     if (model && !models.has(model.id)) models.set(model.id, model);
   }
   return [...models.values()];
-}
-
-const SLOT_IDS = [[334, 399], [738, 1650]].flatMap(([first, last]) =>
-  Array.from({ length: last - first + 1 }, (_, i) => `MODEL_PLACEHOLDER_M${first + i}`));
-const SLOT_POOL = new Set(SLOT_IDS);
-const modelKey = route => JSON.stringify([route.magpieModelId, route.effort]);
-
-class SlotPool {
-  #records = new Map();
-
-  constructor(file) {
-    this.file = file;
-    try {
-      const saved = readPrivateJson(file);
-      if (saved?.version !== 1 || !Array.isArray(saved.slots)) return;
-      for (const record of saved.slots) {
-        if (!SLOT_POOL.has(record?.slotId) || typeof record.modelKey !== 'string' ||
-            !Number.isSafeInteger(record.lastSeenAt)) continue;
-        this.#records.set(record.slotId, record);
-      }
-    } catch { /* Unsafe or unreadable cache. Keep this run's bindings in memory. */ }
-  }
-
-  get size() {
-    return this.#records.size;
-  }
-
-  owns(id) {
-    return this.#records.has(id);
-  }
-
-  #freeSlot(key, reserved) {
-    const seed = createHash('sha256').update(key).digest().readUInt32BE();
-    for (let offset = 0; offset < SLOT_IDS.length; offset++) {
-      const id = SLOT_IDS[(seed + offset) % SLOT_IDS.length];
-      if (!reserved.has(id) && !this.owns(id)) return id;
-    }
-  }
-
-  assign(routes, reserved, canAllocate, now) {
-    const wanted = new Set(Array.from(routes, modelKey));
-    const assigned = new Map();
-    // Bind existing owners first, even on cold start before Google discovery.
-    // A native collision can leave an older retired slot for the same owner.
-    for (const { slotId, modelKey: key, retired } of this.#records.values()) {
-      if (!wanted.has(key) || reserved.has(slotId)) continue;
-      if (!retired || !assigned.has(key)) assigned.set(key, slotId);
-    }
-    let changed = false;
-    if (canAllocate) {
-      const inactive = [...this.#records.values()]
-        .filter(row => assigned.get(row.modelKey) !== row.slotId && !reserved.has(row.slotId))
-        .sort((a, b) => b.lastSeenAt - a.lastSeenAt);
-      for (const key of [...wanted].sort()) {
-        if (assigned.has(key)) continue;
-        const slotId = this.#freeSlot(key, reserved) ?? inactive.pop()?.slotId;
-        if (!slotId) break;
-        assigned.set(key, slotId);
-        this.#records.set(slotId, { slotId, modelKey: key, lastSeenAt: now, retired: false });
-        changed = true;
-      }
-    }
-    for (const row of this.#records.values()) {
-      const retired = assigned.get(row.modelKey) !== row.slotId;
-      if (retired !== row.retired || (!retired && row.lastSeenAt !== now)) changed = true;
-      if (!retired) row.lastSeenAt = now;
-      row.retired = retired;
-    }
-    if (changed && this.file) savePrivateJson(this.file, { version: 1, slots: [...this.#records.values()] });
-    return assigned;
-  }
 }
 
 function catalogRow(model, route) {
@@ -165,8 +96,6 @@ function appendToPicker(doc, keys) {
   for (const key of keys) if (!seen.has(key)) ids.push(key);
 }
 
-const URI_SCHEME = /^[a-z][a-z\d+.-]*:\/\//i;
-
 function normalizeIdentifier(value) {
   return value.replace(/^models\//, '');
 }
@@ -184,7 +113,6 @@ function nativeIdentifiers(doc) {
   for (const [key, row] of Object.entries(doc.models ?? {})) {
     reserve(key);
     reserve(row?.model);
-    reserve(row?.modelUrl);
   }
   return ids;
 }
@@ -194,69 +122,54 @@ function groupKey({ catalogKey, effort }) {
 }
 
 export class ModelCatalog {
-  #models;
-  #lastUpdatedAt;
+  #models = [];
+  #lastUpdatedAt = 0;
   #aliases = new Map();
   #routes = new Map();
   #native = null;
-  #slots;
-  #agentStateFile;
-  #agentStamp;
-  #agentEnabled;
-  #mode;
+  #agentStatePath;
+  #agentExists = true;
+  #agentEnabled = null;
+  #agentMode = 'disconnected';
   #agentGatewayUrl = null;
 
-  constructor({ magpieUrl, modelPrefix = 'magpie/', agentStateFile, slotsFile } = {}) {
+  constructor({ agentStatePath, magpieUrl, modelPrefix = 'magpie/' } = {}) {
     this.magpieUrl = magpieUrl;
     this.modelPrefix = modelPrefix;
-    this.#slots = new SlotPool(slotsFile);
-    this.#agentStateFile = agentStateFile;
+    this.#agentStatePath = agentStatePath;
     this.#syncAgent();
   }
 
   #syncAgent() {
     // The agent state is the entire allowlist. Losing access revokes all routes.
-    let stamp = 'unreadable';
-    let mode = 'invalid';
+    let exists = true;
     let enabled = null;
+    let mode = 'invalid';
     let gatewayUrl = null;
     let models = [];
     try {
-      const stat = privateFileStat(this.#agentStateFile);
-      stamp = stat ? `${stat.mtimeMs}:${stat.size}:${stat.ino}:${stat.ctimeMs}` : 'missing';
-      if (stamp === this.#agentStamp) return;
-      if (!stat) {
+      const state = JSON.parse(readFileSync(this.#agentStatePath, 'utf8'));
+      if (state?.gatewayUrl !== undefined) gatewayUrl = normalizeGatewayUrl(state.gatewayUrl);
+      enabled = state?.enabled === true;
+      if (state?.enabled === false) mode = 'disabled';
+      if (enabled && Array.isArray(state.models)) {
+        models = normalizeModels(state.models);
+        mode = 'agent';
+      }
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        exists = false;
         enabled = false;
         mode = 'disconnected';
-      } else {
-        const state = readPrivateJson(this.#agentStateFile, stat);
-        if (state?.gatewayUrl !== undefined) gatewayUrl = baseUrl('gatewayUrl', state.gatewayUrl);
-        enabled = state?.enabled === true;
-        if (state?.enabled === false) mode = 'disabled';
-        if (enabled && Array.isArray(state.models)) {
-          models = normalizeModels(state.models);
-          mode = 'agent';
-        }
       }
-    } catch {
-      if (stamp === this.#agentStamp) return;
     }
-    this.#agentStamp = stamp;
+    this.#agentExists = exists;
     this.#agentEnabled = enabled;
-    this.#mode = mode;
+    this.#agentMode = mode;
     this.#agentGatewayUrl = mode === 'agent' ? gatewayUrl : null;
     this.#models = models;
     this.#lastUpdatedAt = Date.now();
     this.#index();
-    return true;
-  }
-
-  get slotsCount() {
-    return this.#slots.size;
-  }
-
-  stopPersisting() {
-    this.#slots.file = undefined;
   }
 
   get agentGatewayUrl() {
@@ -268,23 +181,17 @@ export class ModelCatalog {
     this.#syncAgent();
     const gateway = this.#agentGatewayUrl ?? this.magpieUrl;
     return {
-      exists: this.#agentStamp === 'unreadable' ? null : this.#agentStamp !== 'missing',
-      enabled: this.#agentEnabled, connected: this.#mode === 'agent',
-      mode: this.#mode, modelCount: this.#models.length,
+      exists: this.#agentExists, enabled: this.#agentEnabled, connected: this.#agentMode === 'agent',
+      mode: this.#agentMode, modelCount: this.#models.length,
       gatewayUrl: URL.canParse(gateway) ? new URL(gateway).origin : null,
     };
   }
 
-  async getMagpieModels() {
-    this.#syncAgent();
-    return this.#models;
-  }
-
   #index() {
     const routes = new Map();
+    const aliases = new Map();
     const used = new Set(this.#native);
-    // Reserve raw names first. A gateway can itself expose names resembling a
-    // picker key, a placeholder, or a different model's @effort wire name.
+    // Reserve raw names first so a picker key or placeholder never shadows them.
     const rawIds = new Set();
     for (const { id, efforts } of this.#models) {
       rawIds.add(id);
@@ -294,48 +201,34 @@ export class ModelCatalog {
         used.add(`${id}:${effort}`);
       }
     }
+    let slot = 0;
     for (const model of this.#models) {
-      const preferred = this.modelPrefix + model.id;
-      let base = preferred;
-      let suffix = 2;
-      while (used.has(normalizeIdentifier(base)) ||
-             model.efforts.some(e => used.has(normalizeIdentifier(`${base}-${e}`)))) {
-        base = `${preferred}~${suffix++}`;
-      }
+      const base = this.modelPrefix + model.id;
+      if (used.has(normalizeIdentifier(base))) continue;
       used.add(normalizeIdentifier(base));
       const ordered = [model.defaultEffort, ...model.efforts.filter(e => e !== model.defaultEffort)];
       for (const effort of ordered) {
+        // Never claim a placeholder that a native or raw model already reserves.
+        while (SLOT_IDS[slot] && used.has(SLOT_IDS[slot])) slot++;
+        const placeholder = SLOT_IDS[slot++];
+        if (!placeholder) break;
+        used.add(placeholder);
         const catalogKey = base + (effort ? `-${effort}` : '');
-        used.add(normalizeIdentifier(catalogKey));
         const displayName = model.displayName + (effort ? ` (${LABEL[effort]})` : '');
-        routes.set(catalogKey, { magpieModelId: model.id, effort, catalogKey, placeholder: null, displayName });
-      }
-    }
-
-    const slots = this.#slots.assign(routes.values(), used, this.#native !== null, this.#lastUpdatedAt);
-    const aliases = new Map();
-    for (const [key, route] of routes) {
-      route.placeholder = slots.get(modelKey(route)) ?? null;
-      if (route.placeholder) aliases.set(route.placeholder, route);
-      else if (this.#native) {
-        routes.delete(key);
-        continue;
-      }
-      const { magpieModelId: id, effort } = route;
-      const group = normalizeIdentifier(groupKey(route));
-      aliases.set(normalizeIdentifier(key), route);
-      if (!aliases.has(group)) aliases.set(group, route);
-      if (!aliases.has(id) && !this.#slots.owns(id) && (this.#native || !/^MODEL_PLACEHOLDER_M\d+$/.test(id))) {
-        aliases.set(id, route);
-      }
-      // Treat ':' and '@' as effort separators only for declared variants. A
-      // literal ID ending in either spelling keeps its own route and signature.
-      if (effort) {
-        for (const alias of [`${id}@${effort}`, `${id}:${effort}`]) {
-          if (!rawIds.has(alias)) aliases.set(alias, route);
+        const route = Object.freeze({ magpieModelId: model.id, effort, catalogKey, placeholder, displayName });
+        routes.set(catalogKey, route);
+        aliases.set(placeholder, route);
+        aliases.set(normalizeIdentifier(catalogKey), route);
+        const group = normalizeIdentifier(groupKey(route));
+        if (!aliases.has(group)) aliases.set(group, route);
+        if (!aliases.has(model.id) && !/^MODEL_PLACEHOLDER_M\d+$/.test(model.id)) aliases.set(model.id, route);
+        // Treat ':' and '@' as effort separators only for declared variants.
+        if (effort) {
+          for (const alias of [`${model.id}@${effort}`, `${model.id}:${effort}`]) {
+            if (!rawIds.has(alias)) aliases.set(alias, route);
+          }
         }
       }
-      Object.freeze(route);
     }
     this.#routes = routes;
     this.#aliases = aliases;
@@ -346,8 +239,7 @@ export class ModelCatalog {
     if (!doc || typeof doc !== 'object' || Array.isArray(doc) || doc.error) return doc;
     if (doc.models != null && (typeof doc.models !== 'object' || Array.isArray(doc.models))) return doc;
     this.#native = nativeIdentifiers(doc);
-    // Native slots can change even when the agent state has not.
-    if (!this.#syncAgent()) this.#index();
+    this.#syncAgent();
     const grouped = doc.groupedModels;
     const models = new Map(this.#models.map(model => [model.id, model]));
     const keys = [];
@@ -374,7 +266,6 @@ export class ModelCatalog {
     if (typeof identifier !== 'string') return null;
     const key = normalizeIdentifier(identifier);
     if (this.#native?.has(key)) return null;
-    if (this.#slots.owns(key)) return this.#aliases.get(key) ?? null;
     return this.#aliases.get(identifier) ?? this.#aliases.get(key) ?? null;
   }
 
@@ -383,11 +274,7 @@ export class ModelCatalog {
     const key = normalizeIdentifier(identifier);
     if (this.#native?.has(key)) return false;
     // Model URLs outside the native catalog must never fall through to Google.
-    return URI_SCHEME.test(key) || key.startsWith('magpie/') || key.startsWith(this.modelPrefix) || this.#slots.owns(key);
-  }
-
-  async ensureAndResolve(identifier) {
-    return this.resolveModel(identifier);
+    return URI_SCHEME.test(key) || key.startsWith('magpie/') || key.startsWith(this.modelPrefix) || this.#aliases.has(key);
   }
 
   getStats() {
@@ -398,8 +285,4 @@ export class ModelCatalog {
       lastUpdatedAt: this.#lastUpdatedAt,
     };
   }
-}
-
-export function createCatalogManager(options) {
-  return new ModelCatalog(options);
 }

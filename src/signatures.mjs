@@ -1,53 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
-import {
-  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync,
-} from 'node:fs';
-import { dirname } from 'node:path';
-
-// The signature and slot caches share the same private JSON storage rules. Callers
-// distinguish missing files from unsafe or unreadable state when authorizing models.
-export function privateFileStat(file) {
-  if (!file) return;
-  const dir = lstatSync(dirname(file), { throwIfNoEntry: false });
-  const stat = lstatSync(file, { throwIfNoEntry: false });
-  if ((dir && !dir.isDirectory()) || (stat && !stat.isFile())) throw new Error('Unsafe private file');
-  return stat;
-}
-
-export function readPrivateJson(file, stat = privateFileStat(file)) {
-  if (!stat) return;
-  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const current = fstatSync(fd);
-    if (!current.isFile() || current.dev !== stat.dev || current.ino !== stat.ino) throw new Error('Private file changed');
-    return JSON.parse(readFileSync(fd, 'utf8'));
-  } finally {
-    closeSync(fd);
-  }
-}
-
-export function savePrivateJson(file, data) {
-  let temp;
-  try {
-    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    privateFileStat(file);
-    const path = `${file}.${randomUUID()}.tmp`;
-    const fd = openSync(path, 'wx', 0o600);
-    temp = path;
-    try {
-      writeFileSync(fd, JSON.stringify(data));
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(temp, file);
-    return true;
-  } catch {
-    if (temp) {
-      try { rmSync(temp, { force: true }); } catch { /* best effort */ }
-    }
-    return false;
-  }
-}
+import { createHash } from 'node:crypto';
 
 export const SIGNATURE_STANDIN = 'magpie_thought_sig_standin';
 // AGY can encode the literal marker as bytes or decode it as base64url and
@@ -69,8 +20,7 @@ function fingerprint(fields) {
   return createHash('sha256').update(json).digest('base64url');
 }
 
-function callKeys(call, scope) {
-  const { sessionId, baseModelId } = scope ?? {};
+function callKeys(call, sessionId, baseModelId) {
   if (!nonempty(sessionId) || !nonempty(baseModelId) || !nonempty(call.name)) return [];
   const fields = [sessionId, baseModelId, call.name, call.args ?? {}];
   const withoutId = fingerprint(fields);
@@ -101,79 +51,32 @@ function rewriteParts(payload, outbound, transform) {
   return copy ?? payload;
 }
 
-export function createSignatureStore({ filePath, maxEntries = 5000, ttlMs = 30 * 24 * 60 * 60 * 1000, enabled = true } = {}) {
+// In-memory only: signatures live for the host process that produced them.
+export function createSignatureStore({ maxEntries = 2000 } = {}) {
   const entries = new Map();
-  let dirty = false;
-  if (enabled && filePath) {
-    try {
-      const saved = readPrivateJson(filePath);
-      if (saved?.version === 1 && Array.isArray(saved.entries)) {
-        const now = Date.now();
-        for (const entry of saved.entries) {
-          if (typeof entry?.key !== 'string' || !/^[\w-]{43}$/.test(entry.key) ||
-              !Number.isSafeInteger(entry.at) || entry.at > now ||
-              (entry.signature !== null && (!nonempty(entry.signature) || isStandIn(entry.signature)))) continue;
-          if (entry.at <= now - ttlMs) {
-            dirty = true;
-            continue;
-          }
-          entries.set(entry.key, { signature: entry.signature, at: entry.at });
-        }
-      }
-    } catch { /* Missing or unreadable cache. Start empty. */ }
-  }
 
-  function prune(now) {
-    for (const [key, entry] of entries) {
-      if (entry.at > now - ttlMs && entries.size <= maxEntries) break;
-      entries.delete(key);
-      dirty = true;
-    }
+  function remember(key, signature) {
+    entries.delete(key);
+    entries.set(key, signature);
+    if (entries.size > maxEntries) entries.delete(entries.keys().next().value);
   }
-
-  function flush() {
-    prune(Date.now());
-    if (!dirty || !filePath) return;
-    const rows = Array.from(entries, ([key, entry]) => ({ key, ...entry }));
-    dirty = !savePrivateJson(filePath, { version: 1, entries: rows });
-  }
-  flush();
 
   return {
-    rewriteOutboundPayload(payload, scope) {
-      if (!enabled) return payload;
-      const at = Date.now();
-      const result = rewriteParts(payload, true, (call, signature) => {
+    rewrite(payload, sessionId, baseModelId) {
+      return rewriteParts(payload, true, (call, signature) => {
         if (isStandIn(signature)) return signature;
-        for (const key of callKeys(call, scope)) {
-          const prior = entries.get(key);
-          const conflict = prior && prior.at > at - ttlMs && prior.signature !== signature;
-          // Persist ambiguous keys as tombstones until expiry. A later matching
-          // call cannot disambiguate the older history, even after a restart.
-          entries.delete(key);
-          entries.set(key, { signature: conflict ? null : signature, at });
-          dirty = true;
-        }
+        for (const key of callKeys(call, sessionId, baseModelId)) remember(key, signature);
         return SIGNATURE_STANDIN;
       });
-      flush();
-      return result;
     },
-    restoreInboundPayload(payload, scope) {
-      flush();
+    restore(payload, sessionId, baseModelId) {
       return rewriteParts(payload, false, (call, signature) => {
         if (!isStandIn(signature)) return signature;
-        const entry = entries.get(callKeys(call, scope).at(-1));
-        if (entry && entry.at > Date.now() - ttlMs) return entry.signature;
+        return entries.get(callKeys(call, sessionId, baseModelId).at(-1));
       });
     },
     size() {
-      flush();
       return entries.size;
-    },
-    flush,
-    stopPersisting() {
-      filePath = undefined;
     },
   };
 }
