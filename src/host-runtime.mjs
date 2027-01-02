@@ -8,7 +8,7 @@ const hosts = new WeakMap()
 export function startHostRuntime({
   proc = process, stdin = proc.stdin, port = DEFAULT_CONFIG.port,
   homeDir, env = process.env, opsModule = ops, platform = process.platform,
-  execFileImpl, spawnImpl,
+  execFileImpl, execFileSyncImpl, spawnImpl,
 } = {}) {
   if (hosts.has(proc)) return hosts.get(proc)
 
@@ -28,18 +28,21 @@ export function startHostRuntime({
   // A reloading host can wait briefly for the retiring host to release the port.
   const deadline = Date.now() + 5000
 
+  function clearWindowsEnv() {
+    if (platform !== 'win32' || !configuredWindowsEnv) return
+    configuredWindowsEnv = false
+    try { opsModule.disableWindowsEnvSync({ env, execFileSyncImpl }) } catch {}
+  }
+
   function stop() {
     if (stopping) return stopping
     clearTimeout(timer)
+    clearWindowsEnv()
     for (const [source, event] of events) source?.off(event, stop)
+    proc?.off?.('exit', clearWindowsEnv)
     hosts.delete(proc)
     stopping = bridge.stop()
       .catch(() => console.warn('magpie-agy-byom could not close its listener.'))
-      .then(() => {
-        if (platform !== 'win32' || !configuredWindowsEnv) return
-        configuredWindowsEnv = false
-        return Promise.resolve(opsModule.disableEnv({ homeDir, env, platform, execFileImpl })).catch(() => {})
-      })
     return stopping
   }
 
@@ -66,12 +69,7 @@ export function startHostRuntime({
       })
       if (platform === 'win32') {
         configuredWindowsEnv = true
-        if (stopping) {
-          configuredWindowsEnv = false
-          try {
-            await opsModule.disableEnv({ homeDir, env, platform, execFileImpl })
-          } catch {}
-        }
+        if (stopping) clearWindowsEnv()
       }
     } catch {
       if (!stopping) console.warn('magpie-agy-byom is running, but could not configure the environment.')
@@ -79,6 +77,7 @@ export function startHostRuntime({
   }
 
   // Magpie's readline close handler can synchronously exit on stdin end.
+  proc?.once?.('exit', clearWindowsEnv)
   for (const [source, event] of events) source?.prependOnceListener(event, stop)
   const startup = bind().then(() => ({ bridge, stop }))
   hosts.set(proc, startup)

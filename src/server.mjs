@@ -228,7 +228,7 @@ export function createBridgeServer(options = {}) {
 
   function stop() {
     if (!server.listening) return Promise.resolve();
-    return new Promise(resolve => { server.close(() => resolve()); })
+    return new Promise(resolve => { server.close(() => resolve()); server.closeAllConnections?.(); })
       .then(() => googleTransport?.close?.());
   }
 

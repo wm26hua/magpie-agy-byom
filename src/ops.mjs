@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -114,6 +114,13 @@ async function setWindowsEnv(origin, env, execFileImpl) {
   await promisify(run)('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
     encoding: 'utf8', shell: false, windowsHide: true, stdio: 'pipe', timeout: 3000,
     env: scopedPowerShellEnv(env),
+  })
+}
+
+export function disableWindowsEnvSync({ env = process.env, execFileSyncImpl = execFileSync } = {}) {
+  execFileSyncImpl('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    "[Environment]::SetEnvironmentVariable('CLOUD_CODE_URL', $null, 'User')"], {
+    encoding: 'utf8', shell: false, windowsHide: true, stdio: 'pipe', timeout: 3000, env: scopedPowerShellEnv(env),
   })
 }
 

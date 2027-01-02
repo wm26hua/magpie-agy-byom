@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { connect as netConnect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -74,18 +75,31 @@ test('host runtime shares one listener, stops on stdin end and gates CLOUD_CODE_
     rmSync(paths.enabledFile);
     assert.equal(await resolve(), 'prior');
   }
+  const socket = netConnect(runtime.bridge.getAddress().port, '127.0.0.1');
+  await once(socket, 'connect');
+  socket.write('GET /healthz HTTP/1.1\r\n');
   args.stdin.emit('end');
   assert.equal(runtime.bridge.server.listening, false);
   await runtime.stop();
+  socket.destroy();
 });
 
-test('stopping a Windows host clears the user CLOUD_CODE_URL variable', async t => {
+test('stopping a Windows host clears the user CLOUD_CODE_URL variable synchronously', async t => {
   const homeDir = tempHome(t, 'magpie-host-win-');
   const calls = [];
+  const order = [];
+  const proc = new EventEmitter();
+  const stdin = new EventEmitter();
   const args = {
-    homeDir, port: 0, platform: 'win32', proc: new EventEmitter(), stdin: new EventEmitter(),
+    homeDir, port: 0, platform: 'win32', proc, stdin,
     env: { MAGPIE_AGY_BYOM_NO_DOWNLOAD: '1' },
-    execFileImpl(file, argv, options, callback) { calls.push({ file, argv, options }); callback(null, ''); },
+    execFileImpl(file, argv, options, callback) { calls.push({ file, argv, options }); order.push('enable'); callback(null, ''); },
+    execFileSyncImpl(file, argv, options) {
+      order.push('disable');
+      assert.equal(bridge.server.listening, true);
+      calls.push({ file, argv, options });
+      return '';
+    },
   };
   const { bridge, stop } = await startHostRuntime(args);
   t.after(stop);
@@ -93,7 +107,13 @@ test('stopping a Windows host clears the user CLOUD_CODE_URL variable', async t 
   assert.equal(calls.length, 1);
   assert.equal(calls[0].file, 'powershell.exe');
   assert.match(calls[0].argv.at(-1), new RegExp(`SetEnvironmentVariable\\('CLOUD_CODE_URL', 'http://127\\.0\\.0\\.1:${port}', 'User'\\)`));
-  await stop();
+  // Magpie's readline close handler can synchronously exit right after stdin ends.
+  proc.once('exit', () => order.push('exit'));
+  stdin.on('end', () => proc.emit('exit'));
+  stdin.emit('end');
+  assert.deepEqual(order, ['enable', 'disable', 'exit']);
   assert.equal(calls.length, 2);
   assert.match(calls[1].argv.at(-1), /SetEnvironmentVariable\('CLOUD_CODE_URL', \$null, 'User'\)/);
+  await stop();
+  assert.equal(calls.length, 2);
 });
