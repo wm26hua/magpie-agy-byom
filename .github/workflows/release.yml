@@ -85,6 +85,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -100,5 +101,17 @@ jobs:
           gh release list --limit 100 --json tagName -q '.[].tagName' | while IFS= read -r tag; do
             if [[ -n "$tag" && "$tag" != "$keep" ]]; then
               gh release delete "$tag" --cleanup-tag --yes
+            fi
+          done
+      - name: Delete older workflow runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api --paginate "repos/$GH_REPO/actions/runs?per_page=100" \
+            --jq ".workflow_runs[] | select(.status == \"completed\" and .id != $GITHUB_RUN_ID) | .id" |
+          while IFS= read -r id; do
+            if [[ -n "$id" ]]; then
+              gh api -X DELETE "repos/$GH_REPO/actions/runs/$id" || true
             fi
           done
