@@ -9,7 +9,7 @@ import { parseArgs } from 'node:util';
 const { values } = parseArgs({ options: {
   os: { type: 'string', default: process.platform === 'win32' ? 'windows' : process.platform },
   arch: { type: 'string', default: process.arch === 'x64' ? 'amd64' : process.arch },
-  out: { type: 'string' }, check: { type: 'boolean' }, json: { type: 'boolean' },
+  out: { type: 'string' }, check: { type: 'boolean' },
 } });
 const { os, arch } = values;
 const target = `${os}-${arch}`;
@@ -54,17 +54,13 @@ function main() {
   const stat = lstatSync(binaryPath, { throwIfNoEntry: false });
   const exists = stat?.isFile() ?? false;
   const sha256 = exists ? createHash('sha256').update(readFileSync(binaryPath)).digest('hex') : null;
-  if (values.json) {
-    console.log(JSON.stringify({ target, binaryPath, exists, size: exists ? stat.size : 0, sha256 }));
-  } else {
-    console.log(`${sha256 ?? 'Missing'}  ${binaryPath}`);
-  }
+  console.log(`${sha256 ?? 'Missing'}  ${binaryPath}`);
   if (!exists) process.exitCode = 1;
 }
 
 try {
   main();
 } catch (error) {
-  console.error(values.json ? JSON.stringify({ error: error.message }) : error.message);
+  console.error(error.message);
   process.exitCode = 1;
 }

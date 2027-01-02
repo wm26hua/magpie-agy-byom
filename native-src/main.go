@@ -8,14 +8,12 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,13 +28,12 @@ const (
 
 // encoding/json handles the base64 conversion for Body and outgoing chunks.
 type command struct {
-	Type, Upstream, Proxy string
-	ID                    uint64
-	Method, Path          string
-	Headers               [][2]string
-	Body                  []byte
-	TimeoutMs             int32
-	Credits               int
+	Type, Upstream string
+	ID             uint64
+	Method, Path   string
+	Headers        [][2]string
+	Body           []byte
+	Credits        int
 }
 
 type frame map[string]any
@@ -57,35 +54,15 @@ func (c *call) grant(n int) {
 	}
 }
 
-// net/url can accept unbracketed IPv6 and malformed DNS labels.
-func validHost(u *url.URL) bool {
-	host := u.Hostname()
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.Is6() == strings.HasPrefix(u.Host, "[")
-	}
-	host = strings.TrimSuffix(host, ".")
-	if len(host) > 253 || strings.Trim(host, "0123456789.") == "" || strings.HasPrefix(u.Host, "[") {
-		return false
-	}
-	for _, label := range strings.Split(host, ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for _, c := range label {
-			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// Mirror the bridge's officialUrl restrictions. Only explicit proxies may
-// contain credentials, and their address must be an HTTP(S) origin.
-func endpoint(raw string, proxy bool) *url.URL {
+// Mirror the bridge's officialUrl restrictions.
+func endpoint(raw string) *url.URL {
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !validHost(u) ||
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil ||
 		strings.HasSuffix(u.Host, ":") || strings.ContainsAny(raw, "?#") {
+		return nil
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" || (strings.Contains(host, ":") && !strings.HasPrefix(u.Host, "[")) {
 		return nil
 	}
 	if port := u.Port(); port != "" {
@@ -93,16 +70,6 @@ func endpoint(raw string, proxy bool) *url.URL {
 			return nil
 		}
 	}
-	if proxy {
-		if u.EscapedPath() != "" && u.EscapedPath() != "/" {
-			return nil
-		}
-		return u
-	}
-	if u.User != nil {
-		return nil
-	}
-	host := strings.ToLower(u.Hostname())
 	ip, _ := netip.ParseAddr(host)
 	if host == "localhost" || ip.IsLoopback() {
 		return u
@@ -116,7 +83,7 @@ func endpoint(raw string, proxy bool) *url.URL {
 	return nil
 }
 
-func newClient(proxy string) *http.Client {
+func newClient() *http.Client {
 	transport := &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
 		DialContext:         (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -125,13 +92,6 @@ func newClient(proxy string) *http.Client {
 		TLSNextProto:        make(map[string]func(string, *tls.Conn) http.RoundTripper),
 		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}},
 		IdleConnTimeout:     90 * time.Second,
-	}
-	if proxy != "" {
-		u := endpoint(proxy, true)
-		if u == nil {
-			return nil
-		}
-		transport.Proxy = http.ProxyURL(u)
 	}
 	return &http.Client{
 		Transport: transport,
@@ -170,17 +130,8 @@ func (b *bridge) forward(c *call, m command) error {
 		req.Header.Add(pair[0], pair[1])
 	}
 
-	// Time upstream I/O only when a caller explicitly sets a positive timeout.
 	// Waiting for credit or stdout to drain is intentional backpressure.
-	timeout := time.Duration(m.TimeoutMs) * time.Millisecond
-	var timer *time.Timer
-	if timeout > 0 {
-		timer = time.AfterFunc(timeout, func() { c.cancel(context.DeadlineExceeded) })
-	}
 	res, err := b.client.Do(req)
-	if timer != nil {
-		timer.Stop()
-	}
 	if err != nil {
 		return err
 	}
@@ -201,13 +152,7 @@ func (b *bridge) forward(c *call, m command) error {
 			return c.ctx.Err()
 		case <-c.credits:
 		}
-		if timer != nil {
-			timer.Reset(timeout)
-		}
 		n, readErr := res.Body.Read(buf)
-		if timer != nil {
-			timer.Stop()
-		}
 		if err := c.ctx.Err(); err != nil {
 			return err
 		}
@@ -250,8 +195,6 @@ func (b *bridge) start(parent context.Context, m command) bool {
 		switch cause := context.Cause(ctx); {
 		case cause == context.Canceled:
 			b.send(frame{"type": "err", "id": m.ID, "code": "ABORTED", "message": "request canceled"})
-		case cause == context.DeadlineExceeded:
-			b.send(frame{"type": "err", "id": m.ID, "code": "TIMEOUT", "message": "upstream timed out"})
 		case err != nil:
 			b.send(frame{"type": "err", "id": m.ID, "code": "UPSTREAM_ERROR", "message": "upstream request failed"})
 		default:
@@ -276,19 +219,16 @@ func run(in io.Reader, out io.Writer) int {
 		}
 		return 0
 	}
-	if json.Unmarshal(lines.Bytes(), &init) != nil || init.Type != "init" || endpoint(init.Upstream, false) == nil {
+	if json.Unmarshal(lines.Bytes(), &init) != nil || init.Type != "init" || endpoint(init.Upstream) == nil {
 		return fatal("expected init with a valid upstream")
 	}
 	b.base = strings.TrimRight(init.Upstream, "/")
-	b.client = newClient(init.Proxy)
-	if b.client == nil {
-		return fatal("invalid HTTP proxy")
-	}
+	b.client = newClient()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer b.client.CloseIdleConnections()
 	defer b.wg.Wait()
 	defer cancel()
-	if b.send(frame{"type": "ready", "goVersion": runtime.Version()}) != nil {
+	if b.send(frame{"type": "ready"}) != nil {
 		return 1
 	}
 	for lines.Scan() {
@@ -323,9 +263,5 @@ func run(in io.Reader, out io.Writer) int {
 }
 
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == "--version" {
-		fmt.Println("google-transport", runtime.Version())
-		return
-	}
 	os.Exit(run(os.Stdin, os.Stdout))
 }

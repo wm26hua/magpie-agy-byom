@@ -89,9 +89,8 @@ try {
 } finally { $zip.Dispose() }
 Expand-Archive -LiteralPath $env:MAGPIE_ARCHIVE -DestinationPath . -Force`
 
-async function install(spec, base, fetchImpl, env, signal) {
-  if (base !== spec.releaseBaseUrl) base = baseUrl('releaseBaseUrl', base)
-  const { archiveName, binaryName, binaryPath } = spec
+async function install(spec, fetchImpl, env, signal) {
+  const { archiveName, binaryName, binaryPath, releaseBaseUrl: base } = spec
   const manifest = await asset(base, 'checksums.txt', 128 * 1024, fetchImpl, signal)
   const entries = manifest.toString().split(/\r?\n/).map(line => /^([0-9a-f]{64})\s+\*?(\S+)$/i.exec(line))
     .filter(match => match?.[2] === archiveName)
@@ -134,8 +133,8 @@ async function install(spec, base, fetchImpl, env, signal) {
 }
 
 // Overlapping hosts share an install. A canceled host must not block a reload.
-function bootstrap(spec, base, fetchImpl, env) {
-  const key = `${base}/${spec.archiveName}\0${resolve(spec.binaryPath)}`
+function bootstrap(spec, fetchImpl, env) {
+  const key = `${spec.releaseBaseUrl}/${spec.archiveName}\0${resolve(spec.binaryPath)}`
   const shared = downloads.get(key)
   if (shared?.retryAt > Date.now()) return null
   if (shared?.done) {
@@ -147,10 +146,11 @@ function bootstrap(spec, base, fetchImpl, env) {
   const evict = () => {
     if (downloads.get(key)?.controller === controller) downloads.delete(key)
   }
-  signal.addEventListener('abort', evict, { once: true })
-  const done = install(spec, base, fetchImpl, env, signal).then(() => true, () => false).then(ok => {
-    signal.removeEventListener('abort', evict)
-    if (ok || signal.aborted) evict()
+  // Intentional close evicts immediately; timeout or download failure keeps a cooldown.
+  controller.signal.addEventListener('abort', evict, { once: true })
+  const done = install(spec, fetchImpl, env, signal).then(() => true, () => false).then(ok => {
+    controller.signal.removeEventListener('abort', evict)
+    if (ok || controller.signal.aborted) evict()
     else downloads.set(key, { retryAt: Date.now() + 15_000 })
     return ok
   })
@@ -215,7 +215,7 @@ function launch(file, upstream, env, spawnImpl, crashed) {
     const call = pending.get(id)
     if (!call) return // A canceled stream may still have frames in the pipe.
     if (type === 'err') {
-      return finish(id, failure(['ABORTED', 'TIMEOUT'].includes(code) ? code : 'UPSTREAM_ERROR'))
+      return finish(id, failure(code === 'ABORTED' ? code : 'UPSTREAM_ERROR'))
     }
     if (type === 'res' && !call.controller && Number.isInteger(status) && status >= 100 && status <= 599) {
       const fields = new Headers(headers)
@@ -242,7 +242,7 @@ function launch(file, upstream, env, spawnImpl, crashed) {
     lost()
   }
 
-  function request({ method, path, headers, bodyBuffer, timeoutMs, signal }) {
+  function request({ method, path, headers, bodyBuffer, signal }) {
     const id = ++nextId
     const pairs = Array.isArray(headers) ? headers : [...new Headers(headers)]
     const body = bodyBuffer == null ? '' : Buffer.from(bodyBuffer).toString('base64')
@@ -254,7 +254,7 @@ function launch(file, upstream, env, spawnImpl, crashed) {
       }
       pending.set(id, { resolve, reject, signal, abort, credits: 4 })
       signal?.addEventListener('abort', abort, { once: true })
-      send({ type: 'req', id, method, path, headers: pairs, body, timeoutMs })
+      send({ type: 'req', id, method, path, headers: pairs, body })
     })
   }
 
@@ -264,14 +264,14 @@ function launch(file, upstream, env, spawnImpl, crashed) {
   lines.on('error', lost).once('close', lost).on('line', line => {
     try { receive(JSON.parse(line)) } catch { lost() }
   })
-  send({ type: 'init', upstream, proxy: '' })
+  send({ type: 'init', upstream })
   return { ready, request, close, get started() { return started && !stopped } }
 }
 
 export function createGoogleTransport({
   upstream = DEFAULT_CONFIG.officialUrl, env = process.env,
   binDir, version, platform, arch, binaryPathOverride = env.MAGPIE_AGY_BYOM_GO_HELPER,
-  autoDownload = true, releaseBaseUrl, fetchImpl = fetch, spawnImpl = spawn, logger = console,
+  autoDownload = true, fetchImpl = fetch, spawnImpl = spawn, logger = console,
 } = {}) {
   upstream = baseUrl('officialUrl', upstream)
   const spec = resolveTransportBinarySpec({ binDir, version, platform, arch })
@@ -309,7 +309,7 @@ export function createGoogleTransport({
     const file = find()
     if (file) return start(file)
     if (!spec || !autoDownload || env.MAGPIE_AGY_BYOM_NO_DOWNLOAD === '1') return false
-    download = bootstrap(spec, releaseBaseUrl ?? spec.releaseBaseUrl, fetchImpl, env)
+    download = bootstrap(spec, fetchImpl, env)
     if (download) {
       error = null
       const installedFile = await download.done ? find() : null
@@ -321,7 +321,7 @@ export function createGoogleTransport({
   }
   const ready = initialize()
 
-  async function request({ method = 'GET', path, headers = {}, bodyBuffer, timeoutMs = 0, signal }) {
+  async function request({ method = 'GET', path, headers = {}, bodyBuffer, signal }) {
     signal?.throwIfAborted()
     if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || /[\\#\x00-\x1f]/.test(path)) {
       throw new TypeError('Expected a relative Google request path.')
@@ -342,7 +342,7 @@ export function createGoogleTransport({
     if (closing) throw failure('CLOSED')
     if (!current?.started) throw failure('HELPER_UNAVAILABLE')
     // A request handed to the helper must never be replayed after a pipe error.
-    return current.request({ method, path, headers, bodyBuffer, timeoutMs, signal })
+    return current.request({ method, path, headers, bodyBuffer, signal })
   }
   function getStatus() {
     return {

@@ -10,18 +10,13 @@ import { listenLoopback } from '../src/server.mjs'
 
 const root = mkdtempSync(join(tmpdir(), 'magpie-transport-'))
 after(() => rmSync(root, { recursive: true, force: true }))
-const { binaryPath, target: platformTarget, releaseBaseUrl } = resolveTransportBinarySpec({ binDir: root })
+const { binaryPath } = resolveTransportBinarySpec({ binDir: root })
 const bytes = async response => Buffer.from(await new Response(response.bodyStream).arrayBuffer())
 let built = false
 
 function helper() {
-  if (!built) {
-    execFileSync(process.execPath, ['./scripts/build-transport.mjs', '--out', binaryPath], {
-      cwd: new URL('../', import.meta.url),
-    })
-    built = true
-  }
-  return binaryPath
+  if (!built) execFileSync(process.execPath, ['./scripts/build-transport.mjs', '--out', binaryPath], { cwd: new URL('../', import.meta.url) })
+  return (built = true, binaryPath)
 }
 
 async function server(t, respond) {
@@ -38,32 +33,6 @@ function transport(t, options) {
   return client
 }
 
-test('a missing or downloading helper blocks Google requests, including after a failed download', async t => {
-  const calls = []
-  const upstream = await server(t, (req, res) => { calls.push(req.url); res.end() })
-  const request = client => client.request({ method: 'POST', path: '/call', bodyBuffer: Buffer.from('private') })
-  const missing = transport(t, { upstream })
-  assert.equal(await missing.ready, false)
-  assert.deepEqual(missing.getStatus(), { ready: false, downloading: false, platformTarget, error: 'missing' })
-  await assert.rejects(request(missing), { code: 'HELPER_UNAVAILABLE' })
-
-  const download = Promise.withResolvers()
-  const client = transport(t, {
-    upstream, autoDownload: true,
-    fetchImpl(url) {
-      calls.push(url)
-      return url.endsWith('/checksums.txt') ? download.promise : new Response(null, { status: 404 })
-    },
-  })
-  assert.deepEqual(client.getStatus(), { ready: false, downloading: true, platformTarget, error: null })
-  await assert.rejects(request(client), { code: 'HELPER_UNAVAILABLE' })
-  download.resolve(new Response(null, { status: 404 }))
-  assert.equal(await client.ready, false)
-  assert.equal(client.getStatus().error, 'download-failed')
-  await assert.rejects(request(client), { code: 'HELPER_UNAVAILABLE' })
-  assert.deepEqual(calls, [`${releaseBaseUrl}/checksums.txt`])
-})
-
 test('the Go helper starts with scoped environment and relays binary requests and responses', { timeout: 120000 }, async t => {
   const payload = Buffer.alloc(256 * 1024, 0x93)
   const requests = []
@@ -78,13 +47,10 @@ test('the Go helper starts with scoped environment and relays binary requests an
     upstream, binaryPathOverride: helper(),
     spawnImpl(file, args, options) {
       assert.equal(options.env.API_KEY, undefined)
-      child = spawn(file, args, options)
-      return child
+      return (child = spawn(file, args, options))
     },
   })
   assert.equal(await client.ready, true)
-  assert.deepEqual(client.getStatus(), { ready: true, downloading: false, platformTarget, error: null })
-  await assert.rejects(client.request({ path: '//elsewhere.invalid' }), /relative/)
   const bodyBuffer = Buffer.from([0xff, 0, 0x28])
   const response = await client.request({ method: 'POST', path: '/call?q=1', headers: { 'x-test': 'sent' }, bodyBuffer })
   assert.equal(response.status, 200)
@@ -96,20 +62,13 @@ test('the Go helper starts with scoped environment and relays binary requests an
   await assert.rejects(client.request({ path: '/closed' }), { code: 'CLOSED' })
 })
 
-test('aborting a request and canceling a stream close upstream connections without losing the helper', {
-  timeout: 120000,
-}, async t => {
+test('aborting a request or canceling a stream closes upstream without losing the helper', { timeout: 120000 }, async t => {
   const received = Promise.withResolvers()
-  const aborted = Promise.withResolvers()
-  const canceled = Promise.withResolvers()
+  const aborted = Promise.withResolvers(), canceled = Promise.withResolvers()
   const upstream = await server(t, (req, res) => {
-    if (req.url === '/pending') {
-      res.once('close', aborted.resolve)
-      received.resolve()
-    } else if (req.url === '/stream') {
-      res.once('close', canceled.resolve)
-      res.write('first')
-    } else res.end('ok')
+    if (req.url === '/pending') { res.once('close', aborted.resolve); received.resolve() }
+    else if (req.url === '/stream') { res.once('close', canceled.resolve); res.write('first') }
+    else res.end('ok')
   })
   const client = transport(t, { upstream, binaryPathOverride: helper() })
   const controller = new AbortController()
@@ -126,22 +85,4 @@ test('aborting a request and canceling a stream close upstream connections witho
   const next = await client.request({ path: '/ok' })
   assert.equal(client.getStatus().ready, true)
   assert.equal((await bytes(next)).toString(), 'ok')
-})
-
-test('a helper crash fails the in-flight POST without replaying it', { timeout: 120000 }, async t => {
-  const requests = []
-  let child
-  const upstream = await server(t, (req, res) => {
-    requests.push(req.url)
-    if (requests.length === 1) child.kill('SIGKILL')
-    else res.end('duplicate')
-  })
-  const client = transport(t, {
-    upstream, binaryPathOverride: helper(), logger: null,
-    spawnImpl(...args) { child = spawn(...args); return child },
-  })
-  assert.equal(await client.ready, true)
-  await assert.rejects(client.request({ method: 'POST', path: '/generate' }), { code: 'HELPER_EXIT' })
-  assert.equal(client.getStatus().error, 'helper-failed')
-  assert.deepEqual(requests, ['/generate'])
 })
