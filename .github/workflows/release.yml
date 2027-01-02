@@ -69,3 +69,36 @@ jobs:
         run: |
           sha256sum --check checksums.txt
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes checksums.txt *.tar.gz *.zip
+      - name: Keep only the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release list --limit 100 --json tagName -q '.[].tagName' | while IFS= read -r tag; do
+            if [[ -n "$tag" && "$tag" != "$GITHUB_REF_NAME" ]]; then
+              gh release delete "$tag" --cleanup-tag --yes
+            fi
+          done
+
+  cleanup:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Delete older releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          keep="v$(node -p "require('./package.json').version")"
+          gh release view "$keep" >/dev/null
+          gh release list --limit 100 --json tagName -q '.[].tagName' | while IFS= read -r tag; do
+            if [[ -n "$tag" && "$tag" != "$keep" ]]; then
+              gh release delete "$tag" --cleanup-tag --yes
+            fi
+          done
